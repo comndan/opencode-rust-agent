@@ -2,35 +2,42 @@
 """Mobile-viewport UI check for the built frontend (dist/).
 
 Renders the real Vite-built frontend in headless Chromium at phone
-viewports (390dp and 360dp), drives the probe button through a mocked
+viewports (390dp and 360dp), drives every screen through a mocked
 Tauri IPC (window.__TAURI_INTERNALS__, mirroring @tauri-apps/api/mocks)
-that emits Arabic setup-progress lines and returns SAMPLE probe output,
-then asserts the phase-3b layout contract:
+and asserts the phase-6 batch-1 contract:
 
   * forced dark theme (color-scheme: dark, dark layered surfaces,
-    near-white readable text)
-  * top/bottom safe-area handling present in CSS, header/composer
-    padding honoured in the layout
-  * probe output in exactly ONE LTR, bidi-isolated region (no duplicate
-    chat bubble), Arabic progress in its RTL container
-  * no horizontal overflow at either viewport; controls >= 44dp tall
-  * phase-5 free-command panel: run -> output exactly once in its own
-    LTR region with [exit=N], error case shows exit code + first stderr
-    line in its RTL status line, empty command disabled, and commands
-    never create chat bubbles
-  * phase-5b layout contract: the app column is one viewport tall and
-    never document-scrolls; header/probe/command/composer stack in flow
-    with no overlap, the probe button is fully visible below the header,
-    and only output regions shrink/scroll internally
+    near-white readable text) + safe-area handling in CSS/markup
+  * exactly ONE screen panel visible at a time in the 100dvh app
+    column; the document never scrolls, no horizontal overflow
+  * side drawer (المحادثة / الأدوات / الإعدادات pinned at bottom),
+    tools screen with extensible tool cards (الطرفية، فحص البيئة)
+  * chat screen: plain-text assistant reply, calm dark user bubble,
+    live thinking row with elapsed time, activity timeline rows
+    (thinking/tool/retry with durations, consecutive tools grouped
+    under one collapsible "شغّل N من الأوامر" row), error bubble with
+    exit code + first stderr line; probe/terminal UI absent from chat
+  * terminal screen: persistent-session copy, run -> transcript entry
+    exactly once with [exit=N] (including a shown nonzero 127), an
+    infrastructure error shown in its RTL error line, empty input
+    disabled, restart note appended
+  * probe screen: Arabic progress in its RTL log, probe output in
+    exactly ONE LTR bidi-isolated region ending [exit=0]
+  * settings screen: six sections in order (الوكلاء، المزودون،
+    OpenCode، بيئة Linux، المحادثة والبيانات، التطبيق), approval-mode
+    and text-size selections persisted through the mock and applied
+    (large text visibly grows), connection-test result shown,
+    reset-chat two-step confirmation, permissions button status,
+    last error/package count/storage values rendered
+  * all controls >= 48dp where measured; screenshots of every screen
+    and state are saved for human inspection as CI artifacts
 
 Honest limits: this is a desktop-Chromium render of the frontend only.
-It does NOT run the arm64 APK, an Android emulator, proot, or OpenCode,
-and the probe output is sample data injected by the mock. Chat replies are
-likewise sample data from a mocked chat_send; the real OpenCode CLI,
-proot and network are not exercised here. Screenshots are
-saved for human inspection as CI artifacts. Free-command outputs are
-likewise sample data from a mocked linux_command; real proot shell
-execution is not exercised here.
+It does NOT run the arm64 APK, an Android emulator, proot, or
+OpenCode, and every backend reply is SAMPLE data from the mock IPC.
+Terminal persistence was proven off-device separately (x64 rootfs +
+host proot, same guest shell process); that proof is not exercised
+here either.
 """
 
 import json
@@ -62,8 +69,15 @@ USAGE
 [exit=0]"""
 
 SAMPLE_REPLY = "هذا رد OpenCode التجريبي للتحقق من المحادثة."
-
-SAMPLE_COMMAND_OUTPUT = "$ echo $((2+3*4))\n14\n[exit=0]"
+SAMPLE_TERMINAL_OK = "$ echo $((2+3*4))\n14\n[exit=0]"
+SAMPLE_TERMINAL_127 = "$ nosuchcmd-p6\n/bin/sh: 1: nosuchcmd-p6: not found\n[exit=127]"
+SAMPLE_CONNECTION = "اتصال Linux بـ opencode.ai: ناجح\n93.184.215.14 opencode.ai\n[exit=0]"
+SAMPLE_ACTIVITIES = [
+    {"kind": "thinking", "label": "التفكير", "detail": "رموز التفكير: 42", "duration_ms": 1500},
+    {"kind": "tool", "label": "تشغيل uname", "detail": "completed", "duration_ms": None},
+    {"kind": "tool", "label": "تشغيل id", "detail": "completed", "duration_ms": None},
+    {"kind": "thinking", "label": "التفكير", "detail": "", "duration_ms": 6500},
+]
 
 PROGRESS_LINES = [
     "بيئة لينكس وOpenCode جاهزان مسبقاً داخل التطبيق، لن يُعاد تنزيلهما.",
@@ -75,6 +89,7 @@ INIT_SCRIPT = r"""
   const callbacks = new Map();
   const listeners = new Map();
   let eventHandlerId = null;
+  let saved = { policy_mode: "sensitive", text_size: "normal" };
   function registerCallback(callback, once = false) {
     const id = window.crypto.getRandomValues(new Uint32Array(1))[0];
     callbacks.set(id, (data) => {
@@ -90,7 +105,10 @@ INIT_SCRIPT = r"""
   const SAMPLE = __SAMPLE_JSON__;
   const PROGRESS = __PROGRESS_JSON__;
   const REPLY = __REPLY_JSON__;
-  const COMMAND_OUTPUT = __COMMAND_JSON__;
+  const TERMINAL_OK = __TERM_OK_JSON__;
+  const TERMINAL_127 = __TERM_127_JSON__;
+  const CONNECTION = __CONN_JSON__;
+  const ACTIVITIES = __ACT_JSON__;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
     unregisterListener: (_event, id) => callbacks.delete(id),
   };
@@ -118,6 +136,36 @@ INIT_SCRIPT = r"""
           detail: "بيئة لينكس وOpenCode جاهزان داخل التطبيق — اضغط الزر لتشغيل الفحص.",
         };
       }
+      if (cmd === "settings_snapshot") {
+        return {
+          installed: true,
+          detail: "بيئة لينكس وOpenCode جاهزان داخل التطبيق.",
+          ubuntu_version: "24.04.5",
+          opencode_version: "2.4.3",
+          app_version: "0.6.0",
+          rootfs_bytes: 320 * 1024 * 1024,
+          opencode_bytes: 123 * 1024 * 1024,
+          cache_bytes: 0,
+          package_count: 91,
+          last_error: "لا أخطاء مسجّلة بعد.",
+          policy_mode: saved.policy_mode,
+          text_size: saved.text_size,
+        };
+      }
+      if (cmd === "save_settings") {
+        saved = { policy_mode: args.policyMode, text_size: args.textSize };
+        return "حُفظت الإعدادات داخل التطبيق.";
+      }
+      if (cmd === "reset_chat_session") {
+        return "تم مسح جلسة محادثة OpenCode. ستُنشأ جلسة جديدة عند الرسالة التالية.";
+      }
+      if (cmd === "open_app_permissions") {
+        return "فُتحت صفحة أذونات التطبيق في إعدادات Android.";
+      }
+      if (cmd === "connection_test") {
+        await new Promise((r) => setTimeout(r, 200));
+        return CONNECTION;
+      }
       if (cmd === "setup_and_probe") {
         for (const payload of PROGRESS) {
           if (eventHandlerId !== null) {
@@ -135,115 +183,144 @@ INIT_SCRIPT = r"""
         if (String(args.text || "").includes("__CHAT_ERROR__")) {
           throw new Error("تعذّر الحصول على رد من OpenCode (رمز الخروج 1).\nFIRST-STDERR-LINE panic sample");
         }
-        return { text: REPLY };
+        return { text: REPLY, activities: ACTIVITIES };
       }
-      if (cmd === "linux_command") {
-        await new Promise((r) => setTimeout(r, 250));
-        if (String(args.command || "").includes("__CMD_ERROR__")) {
-          throw new Error("تعذّر تنفيذ الأمر (رمز الخروج 127): FIRST-CMD-STDERR-LINE command not found sample");
+      if (cmd === "terminal_run") {
+        await new Promise((r) => setTimeout(r, 200));
+        const command = String(args.command || "");
+        if (command.includes("__TERM_ERROR__")) {
+          throw new Error("توقفت جلسة الطرفية قبل تنفيذ الأمر. FIRST-TERM-STDERR-LINE sample");
         }
-        return COMMAND_OUTPUT;
+        if (command.includes("nosuchcmd-p6")) return TERMINAL_127;
+        return TERMINAL_OK;
+      }
+      if (cmd === "terminal_restart") {
+        return "أُعيد تشغيل جلسة الطرفية من /root.";
       }
       return null;
     },
   };
 })();
-""".replace("__SAMPLE_JSON__", json.dumps(SAMPLE_OUTPUT, ensure_ascii=False)).replace(
-    "__PROGRESS_JSON__", json.dumps(PROGRESS_LINES, ensure_ascii=False)
-).replace("__REPLY_JSON__", json.dumps(SAMPLE_REPLY, ensure_ascii=False)).replace("__COMMAND_JSON__", json.dumps(SAMPLE_COMMAND_OUTPUT, ensure_ascii=False))
+""".replace("__SAMPLE_JSON__", json.dumps(SAMPLE_OUTPUT, ensure_ascii=False)).replace("__PROGRESS_JSON__", json.dumps(PROGRESS_LINES, ensure_ascii=False)).replace("__REPLY_JSON__", json.dumps(SAMPLE_REPLY, ensure_ascii=False)).replace("__TERM_OK_JSON__", json.dumps(SAMPLE_TERMINAL_OK, ensure_ascii=False)).replace("__TERM_127_JSON__", json.dumps(SAMPLE_TERMINAL_127, ensure_ascii=False)).replace("__CONN_JSON__", json.dumps(SAMPLE_CONNECTION, ensure_ascii=False)).replace("__ACT_JSON__", json.dumps(SAMPLE_ACTIVITIES, ensure_ascii=False))
 
-METRICS_JS = r"""
+CHAT_CAPTURE_JS = r"""
 () => {
-  const cs = (sel) => {
-    const el = document.querySelector(sel);
-    return el ? getComputedStyle(el) : null;
-  };
-  const bg = (sel) => { const c = cs(sel); return c ? c.backgroundColor : null; };
-  const fg = (sel) => { const c = cs(sel); return c ? c.color : null; };
-  const probe = document.getElementById('probe-log');
-  const commandLog = document.getElementById('command-log');
-  const commandStatus = document.getElementById('command-status');
-  const setup = document.getElementById('setup-log');
-  const bodyText = document.body.innerText;
-  const h1 = document.querySelector('.header h1').getBoundingClientRect();
-  const rect = (sel) => {
-    const r = document.querySelector(sel).getBoundingClientRect();
-    return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
-  };
+  const cs = (sel) => { const el = document.querySelector(sel); return el ? getComputedStyle(el) : null; };
+  const visible = (el) => !!el && !el.hidden && el.offsetParent !== null;
+  const assistants = Array.from(document.querySelectorAll('#messages .assistant-text'));
   return {
-    innerWidth: window.innerWidth,
-    innerHeight: window.innerHeight,
+    assistantText: (assistants.find(visible) || {}).textContent || "",
+    assistantVisibleCount: assistants.filter(visible).length,
+    errorText: (document.querySelector('#messages .bubble.error') || {}).textContent || "",
+    errorCount: document.querySelectorAll('#messages .bubble.error').length,
+    mineCount: document.querySelectorAll('#messages .bubble.mine').length,
+    activityText: (document.querySelector('#messages .activity-timeline') || {}).textContent || "",
+    activityRowCount: document.querySelectorAll('#messages .activity-row').length,
+    hasToolGroup: Array.from(document.querySelectorAll('#messages summary')).some((s) => s.textContent.includes('شغّل 2 من الأوامر')),
+    chatHasProbeOrTerminal: !!document.querySelector('#screen-chat #probe-log, #screen-chat #terminal-log, #screen-chat #command-log'),
+    sendDisabled: document.getElementById('send').disabled,
+    sendBtnHeight: document.getElementById('send').getBoundingClientRect().height,
+    inputHeight: document.getElementById('message-input').getBoundingClientRect().height,
+    inputBg: cs('#message-input') ? cs('#message-input').backgroundColor : null,
+    assistantFontSize: parseFloat(cs('#messages .assistant-text').fontSize),
+    envPillText: document.getElementById('env-pill').textContent,
+  };
+}
+"""
+
+TERMINAL_CAPTURE_JS = r"""
+() => {
+  const log = document.getElementById('terminal-log');
+  const cs = getComputedStyle(log);
+  return {
+    entries: Array.from(document.querySelectorAll('.term-entry')).map((e) => e.textContent),
+    noteText: (document.querySelector('.term-note') || {}).textContent || "",
+    hintHidden: document.getElementById('terminal-hint').hidden,
+    runDisabledWhenEmpty: document.getElementById('terminal-run').disabled,
+    runBtnHeight: document.getElementById('terminal-run').getBoundingClientRect().height,
+    inputHeight: document.getElementById('terminal-input').getBoundingClientRect().height,
+    restartBtnHeight: document.getElementById('terminal-restart').getBoundingClientRect().height,
+    logDirection: cs.direction,
+    logUnicodeBidi: cs.unicodeBidi,
+    logBg: cs.backgroundColor,
+    logScrollWidth: log.scrollWidth,
+    logClientWidth: log.clientWidth,
+  };
+}
+"""
+
+PROBE_CAPTURE_JS = r"""
+() => {
+  const probe = document.getElementById('probe-log');
+  const cs = getComputedStyle(probe);
+  return {
+    probeText: probe.textContent,
+    probeCount: document.querySelectorAll('#probe-log').length,
+    setupChildCount: document.querySelectorAll('#setup-log div').length,
+    direction: cs.direction,
+    textAlign: cs.textAlign,
+    unicodeBidi: cs.unicodeBidi,
+    overflowWrap: cs.overflowWrap,
+    whiteSpace: cs.whiteSpace,
+    color: cs.color,
+    backgroundColor: cs.backgroundColor,
+    btnHeight: document.getElementById('probe-btn').getBoundingClientRect().height,
+    scrollTop: probe.scrollTop,
+    scrollHeight: probe.scrollHeight,
+    clientHeight: probe.clientHeight,
+    scrollWidth: probe.scrollWidth,
+    clientWidth: probe.clientWidth,
+  };
+}
+"""
+
+SETTINGS_CAPTURE_JS = r"""
+() => {
+  const scroller = document.getElementById('settings-scroll');
+  const heights = (sel) => Array.from(document.querySelectorAll(sel)).filter((el) => el.offsetParent !== null).map((el) => el.getBoundingClientRect().height);
+  const assistant = document.querySelector('#messages .assistant-text');
+  return {
+    sectionIds: Array.from(document.querySelectorAll('.settings-section')).map((s) => s.id),
+    policyChecked: (document.querySelector('input[name="policy-mode"]:checked') || {}).value || "",
+    textSizeChecked: (document.querySelector('input[name="text-size"]:checked') || {}).value || "",
+    bodyLarge: document.body.classList.contains('text-large'),
+    policyStatus: document.getElementById('policy-status').textContent,
+    textSizeStatus: document.getElementById('textsize-status').textContent,
+    connectionResult: document.getElementById('connection-result').textContent,
+    resetStatus: document.getElementById('reset-status').textContent,
+    permissionsStatus: document.getElementById('permissions-status').textContent,
+    lastError: document.getElementById('set-last-error').textContent,
+    packageCount: document.getElementById('set-package-count').textContent,
+    appVersion: document.getElementById('set-app-version').textContent,
+    agentStatus: document.getElementById('set-agent-status').textContent,
+    choiceHeights: heights('.choice'),
+    smallBtnHeights: heights('#screen-settings .small-btn'),
+    scrollerScrollWidth: scroller.scrollWidth,
+    scrollerClientWidth: scroller.clientWidth,
+    assistantFontSizeAfterLarge: assistant ? parseFloat(getComputedStyle(assistant).fontSize) : 0,
+  };
+}
+"""
+
+LAYOUT_CAPTURE_JS = r"""
+() => {
+  const cs = (sel) => { const el = document.querySelector(sel); return el ? getComputedStyle(el) : null; };
+  const visiblePanels = Array.from(document.querySelectorAll('[data-panel]')).filter((p) => !p.hidden);
+  return {
+    visiblePanelCount: visiblePanels.length,
+    visiblePanel: visiblePanels.length === 1 ? visiblePanels[0].dataset.panel : "",
+    titleText: document.getElementById('screen-title').textContent,
     docScrollHeight: document.documentElement.scrollHeight,
-    appRect: rect('.app'),
-    headerRect: rect('.header'),
-    probeBtnRect: rect('#probe-btn'),
-    probePanelRect: rect('.probe-panel'),
-    messagesRect: rect('#messages'),
-    commandPanelRect: rect('.command-panel'),
-    composerRect: rect('#composer'),
-    probeLogRect: rect('#probe-log'),
-    commandLogRect: rect('#command-log'),
-    probeScrollTop: probe.scrollTop,
-    probeScrollHeight: probe.scrollHeight,
-    probeClientHeight: probe.clientHeight,
-    commandScrollTop: commandLog.scrollTop,
-    commandScrollHeight: commandLog.scrollHeight,
-    commandClientHeight: commandLog.clientHeight,
+    innerHeight: window.innerHeight,
+    innerWidth: window.innerWidth,
     docScrollWidth: document.documentElement.scrollWidth,
     bodyScrollWidth: document.body.scrollWidth,
     htmlColorScheme: getComputedStyle(document.documentElement).colorScheme,
-    bodyBg: bg('body'),
-    headerBg: bg('.header'),
-    panelBg: bg('.probe-panel'),
-    composerBg: bg('.composer'),
-    inputBg: bg('#message-input'),
-    probeBg: bg('#probe-log'),
-    setupBg: bg('#setup-log'),
-    bodyColor: fg('body'),
-    headerPColor: fg('.header p'),
-    probeColor: fg('#probe-log'),
-    setupColor: fg('#setup-log'),
-    headerPaddingTop: parseFloat(cs('.header').paddingTop),
-    composerPaddingBottom: parseFloat(cs('.composer').paddingBottom),
-    probeDirection: getComputedStyle(probe).direction,
-    probeTextAlign: getComputedStyle(probe).textAlign,
-    probeUnicodeBidi: getComputedStyle(probe).unicodeBidi,
-    probeOverflowWrap: getComputedStyle(probe).overflowWrap,
-    probeWhiteSpace: getComputedStyle(probe).whiteSpace,
-    probeScrollWidth: probe.scrollWidth,
-    probeClientWidth: probe.clientWidth,
-    setupDirection: getComputedStyle(setup).direction,
-    setupChildCount: setup.children.length,
-    commandLogCount: document.querySelectorAll('#command-log').length,
-    commandText: commandLog.textContent,
-    commandLogHidden: commandLog.hidden,
-    commandStatusText: commandStatus.textContent,
-    commandStatusHidden: commandStatus.hidden,
-    commandRunDisabled: document.getElementById('command-run').disabled,
-    commandDirection: getComputedStyle(commandLog).direction,
-    commandUnicodeBidi: getComputedStyle(commandLog).unicodeBidi,
-    commandScrollWidth: commandLog.scrollWidth,
-    commandClientWidth: commandLog.clientWidth,
-    commandBtnHeight: document.getElementById('command-run').getBoundingClientRect().height,
-    commandInputHeight: document.getElementById('command-input').getBoundingClientRect().height,
-    outputRegionCount: document.querySelectorAll('.command-output').length,
-    probeLogCount: document.querySelectorAll('#probe-log').length,
-    bubbleCount: document.querySelectorAll('#messages .bubble').length,
-    outputBubbleCount: document.querySelectorAll('#messages .bubble.output, #messages .command-output').length,
-    assistantCount: document.querySelectorAll('#messages .bubble.assistant').length,
-    errorCount: document.querySelectorAll('#messages .bubble.error').length,
-    errorText: (document.querySelector('#messages .bubble.error') || {}).textContent || "",
-    assistantText: (document.querySelector('#messages .bubble.assistant') || {}).textContent || "",
-    sendDisabled: document.getElementById('send').disabled,
-    versionOccurrences: bodyText.split('opencode v2.4.3').length - 1,
-    exitOccurrences: bodyText.split('[exit=0]').length - 1,
-    probeText: probe.textContent,
-    probeBtnHeight: document.getElementById('probe-btn').getBoundingClientRect().height,
-    sendBtnHeight: document.getElementById('send').getBoundingClientRect().height,
-    inputHeight: document.getElementById('message-input').getBoundingClientRect().height,
-    headerRectTop: document.querySelector('.header').getBoundingClientRect().top,
-    h1Width: h1.width,
-    h1ScrollWidth: document.querySelector('.header h1').scrollWidth,
+    bodyBg: cs('body') ? cs('body').backgroundColor : null,
+    topbarBg: cs('.topbar') ? cs('.topbar').backgroundColor : null,
+    bodyColor: cs('body') ? cs('body').color : null,
+    topbarMarginTop: parseFloat(cs('.topbar').marginTop),
+    drawerBtnHeight: document.getElementById('drawer-btn').getBoundingClientRect().height,
   };
 }
 """
@@ -267,34 +344,39 @@ def static_checks(failures):
     css = (ROOT / "src" / "styles.css").read_text(encoding="utf-8")
     html = (ROOT / "index.html").read_text(encoding="utf-8")
     js = (ROOT / "src" / "main.js").read_text(encoding="utf-8")
+    order = ["settings-agents", "settings-providers", "settings-opencode", "settings-linux", "settings-chat", "settings-app"]
+    positions = [html.find(f'id="{sid}"') for sid in order]
     checks = [
         ("color-scheme: dark" in css, "CSS forces color-scheme: dark"),
         ("env(safe-area-inset-top" in css, "CSS uses safe-area-inset-top"),
         ("env(safe-area-inset-bottom" in css, "CSS uses safe-area-inset-bottom"),
-        ("unicode-bidi: isolate" in css, "command output is bidi-isolated"),
+        ("unicode-bidi: isolate" in css, "outputs are bidi-isolated"),
         ("overflow-wrap: anywhere" in css, "long output wraps anywhere"),
         ('id="probe-log" class="command-output" dir="ltr"' in html, "single LTR probe-output region in HTML"),
+        (html.count('id="probe-log"') == 1, "exactly one probe-output region"),
         ('id="setup-log" class="setup-log" dir="rtl"' in html, "RTL setup log in HTML"),
-        ('name="theme-color" content="#0c1118"' in html, "dark theme-color meta"),
-        ("background:#0c1118" in html.replace(" ", ""), "inline first-frame dark background"),
-        ("addBubble(output" not in js, "probe output is not duplicated into a chat bubble"),
+        ('name="theme-color" content="#0b0d10"' in html, "dark theme-color meta"),
+        ("background:#0b0d10" in html.replace(" ", ""), "inline first-frame dark background"),
+        ('id="drawer"' in html and 'data-nav="chat"' in html and 'data-nav="tools"' in html and 'data-nav="settings"' in html,
+         "drawer with chat/tools/settings navigation in HTML"),
+        ('id="tool-terminal"' in html and 'id="tool-probe"' in html, "extensible tool cards in HTML"),
+        ('id="terminal-log"' in html and 'id="terminal-input"' in html and 'id="terminal-run"' in html and 'id="terminal-restart"' in html,
+         "persistent terminal screen controls in HTML"),
+        (all(p >= 0 for p in positions) and positions == sorted(positions), "six settings sections in approved order"),
+        ("linux_command" not in js and "linux_command" not in html, "old one-shot linux_command path removed from UI and wiring"),
+        ("id=\"command-input\"" not in html and "command-panel" not in html, "old one-shot command panel removed"),
         ("chat_send" in js, "composer is wired to the real chat command"),
-        ("جارٍ انتظار رد OpenCode" in js, "running state is shown while chat is in flight"),
-        (".bubble.error" in css, "chat error bubble is styled"),
-        ("linux_command" in js, "free-command panel is wired to the linux_command backend"),
-        ("جارٍ تنفيذ الأمر داخل بيئة Linux" in js, "command running state is shown in Arabic"),
-        ('id="command-log" class="command-output" dir="ltr"' in html, "single LTR command-output region in HTML"),
-        ('id="command-input"' in html and 'id="command-run"' in html, "command field and run button in HTML"),
-        (".command-panel" in css and ".command-status" in css, "command panel and status line are styled"),
-        ("height: 100dvh" in css, "app column is exactly one viewport tall (phase 5b)"),
-        ("flex: 0 0 auto" in css and "flex: 1 0 120px" in css, "header/composer never shrink; messages is the only elastic region"),
-        ("min-height: 0" in css, "output regions may shrink internally instead of clipping controls"),
-        ("max-height: min(168px, 22dvh)" in css, "probe output cap scales with viewport height"),
-        ("max-height: min(112px, 15dvh)" in css, "command output cap scales with viewport height"),
-        ("مرحلة 5ب" in html, "header copy is the shortened phase-5b text"),
-        ("probeLog.scrollTop = probeLog.scrollHeight" in js and "commandLog.scrollTop = commandLog.scrollHeight" in js,
-         "filled output blocks scroll to their tail so [exit=N] is visible"),
-        ("ResizeObserver" in js, "output tails stay pinned when panels resize (phase 5b)"),
+        ("terminal_run" in js and "terminal_restart" in js, "terminal is wired to the persistent-session backend"),
+        ("connection_test" in js and "settings_snapshot" in js and "save_settings" in js, "settings actions are wired to the backend"),
+        ("جارٍ انتظار رد OpenCode" in js, "running/thinking state is shown while chat is in flight"),
+        ("renderActivities" in js and "شغّل ${group.length} من الأوامر" in js, "activity timeline groups consecutive tool steps"),
+        (".activity-timeline" in css and ".activity-row" in css, "activity timeline is styled"),
+        (".bubble.error" in css or ".error-turn" in css, "chat error state is styled"),
+        ("height: 100dvh" in css, "app column is exactly one viewport tall (phase 6)"),
+        (".screen" in css and "flex: 1 1 auto" in css, "exactly one flexible screen region at a time"),
+        ("مرحلة 6" in html, "phase-6 header copy present"),
+        ("probeLog.scrollTop = probeLog.scrollHeight" in js, "filled probe output scrolls to its tail so [exit=N] is visible"),
+        ("terminalLog.scrollTop = terminalLog.scrollHeight" in js, "terminal transcript stays pinned to its tail"),
     ]
     for ok, label in checks:
         print(("PASS " if ok else "FAIL ") + "static: " + label)
@@ -302,108 +384,103 @@ def static_checks(failures):
             failures.append("static: " + label)
 
 
-def dynamic_checks(metrics, label, failures):
+def dynamic_checks(cap, label, failures):
     def check(cond, what):
         print(("PASS " if cond else "FAIL ") + f"{label}: {what}")
         if not cond:
             failures.append(f"{label}: {what}")
-    lum = {k: luminance(metrics.get(k)) for k in
-           ("bodyBg", "headerBg", "panelBg", "composerBg", "inputBg", "probeBg", "setupBg",
-            "bodyColor", "headerPColor", "probeColor", "setupColor")}
-    check(metrics["htmlColorScheme"] == "dark", "computed color-scheme is dark")
-    for key in ("bodyBg", "headerBg", "panelBg", "composerBg", "probeBg"):
-        check(lum[key] is not None and lum[key] < 0.08, f"{key} is dark (lum={lum[key]})")
-    check(lum["inputBg"] is not None and lum["inputBg"] < 0.10, f"inputBg is dark (lum={lum['inputBg']})")
-    check(lum["setupBg"] is not None and lum["setupBg"] < 0.10, f"setupBg is dark (lum={lum['setupBg']})")
-    check(lum["bodyColor"] is not None and lum["bodyColor"] > 0.6, "primary text is near-white")
-    check(lum["headerPColor"] is not None and lum["headerPColor"] > 0.25, "header secondary text stays readable")
-    check(lum["probeColor"] is not None and lum["probeColor"] > 0.5, "output text is light on dark")
-    check(metrics["headerPaddingTop"] >= 14, f"header top padding honours safe area (paddingTop={metrics['headerPaddingTop']})")
-    check(metrics["composerPaddingBottom"] >= 12, f"composer bottom padding honours safe area (paddingBottom={metrics['composerPaddingBottom']})")
-    check(metrics["probeDirection"] == "ltr", "probe output direction is ltr")
-    check(metrics["probeTextAlign"] == "left", "probe output is left-aligned")
-    check(metrics["probeUnicodeBidi"] == "isolate", "probe output is bidi-isolated")
-    check(metrics["probeOverflowWrap"] == "anywhere", "probe output wraps anywhere")
-    check("pre-wrap" in (metrics["probeWhiteSpace"] or ""), "probe output preserves wrapped lines")
-    check(metrics["setupDirection"] == "rtl", "Arabic setup log direction is rtl")
-    check(metrics["setupChildCount"] >= 2, "Arabic setup progress lines reached the RTL log")
-    check(metrics["outputRegionCount"] == 2 and metrics["probeLogCount"] == 1 and metrics["commandLogCount"] == 1,
-          "exactly two output regions: one probe + one command")
-    check(metrics["bubbleCount"] == 4 and metrics["outputBubbleCount"] == 0,
-          "user+assistant+error bubbles only; probe output not duplicated into chat")
-    check(metrics["assistantCount"] == 1, "exactly one assistant reply bubble")
-    check(metrics["errorCount"] == 1, "exactly one error bubble from the mocked chat failure")
-    check(metrics["assistantText"] == SAMPLE_REPLY, "assistant bubble shows the mocked reply exactly once")
-    check("رمز الخروج 1" in metrics.get("errorText", ""), "error bubble shows the exit code prominently")
-    check("FIRST-STDERR-LINE" in metrics.get("errorText", ""), "error bubble shows the first stderr line")
-    check(metrics["sendDisabled"] is True, "send stays disabled while the composer is empty")
-    check(metrics["versionOccurrences"] == 1, "sample version string appears exactly once")
-    check(metrics["exitOccurrences"] == 2, "[exit=0] appears exactly twice (probe + command)")
-    check((metrics.get("commandText") or "").startswith("$ echo"), "command output shows the command once")
-    check("14" in (metrics.get("commandText") or "") and (metrics.get("commandText") or "").count("[exit=0]") == 1,
-          "command output shows its result and exactly one [exit=0]")
-    check(metrics.get("commandLogHidden") is False, "command output is visible after a successful run")
-    check("FIRST-CMD-STDERR-LINE" in (metrics.get("commandErrorText") or ""),
-          "command error case shows the first stderr line (captured before the success run)")
-    check("127" in (metrics.get("commandErrorText") or ""), "command error case shows the exit code")
-    check(metrics.get("commandRunDisabled") is True, "run button is disabled while the command field is empty")
-    check(metrics.get("commandDirection") == "ltr", "command output direction is ltr")
-    check(metrics.get("commandUnicodeBidi") == "isolate", "command output is bidi-isolated")
-    check((metrics["probeText"] or "").startswith("== uname =="), "probe output starts with the fixed probe")
-    check(metrics["docScrollWidth"] <= metrics["innerWidth"], f"no horizontal overflow (doc {metrics['docScrollWidth']} <= vw {metrics['innerWidth']})")
-    check(metrics["bodyScrollWidth"] <= metrics["innerWidth"], "body has no horizontal overflow")
-    check(metrics["probeScrollWidth"] <= metrics["probeClientWidth"] + 1, "output block itself does not overflow sideways")
-    check(metrics["probeBtnHeight"] >= 44, "probe button is at least 44dp tall")
-    check(metrics.get("commandBtnHeight", 0) >= 44, "command run button is at least 44dp tall")
-    check(metrics.get("commandInputHeight", 0) >= 44, "command input is at least 44dp tall")
-    check(metrics.get("commandScrollWidth", 0) <= metrics.get("commandClientWidth", 0) + 1,
-          "command output block does not overflow sideways")
-    check(metrics["sendBtnHeight"] >= 44, "send button is at least 44dp tall")
-    check(metrics["inputHeight"] >= 44, "composer input is at least 44dp tall")
-    check(0 <= metrics["headerRectTop"] < 1, "header starts at the very top (safe-area paint area)")
-    check(metrics["h1ScrollWidth"] <= max(metrics["innerWidth"], metrics["h1Width"] + 32), "title does not overflow horizontally")
-    # Phase 5b structural layout: fully-expanded mock state (probe output +
-    # 4 chat bubbles + command output all visible) must still stack every
-    # section inside the viewport with no overlap and no clipping.
-    vh = metrics.get("innerHeight") or 0
-    check(metrics.get("docScrollHeight", 999999) <= vh + 1,
-          f"document does not scroll vertically (scrollHeight={metrics.get('docScrollHeight')} <= vh {vh})")
-    def _rect(key):
-        return metrics.get(key) or {}
-    def _inside_viewport(key, label):
-        r = _rect(key)
-        ok = (bool(r) and r.get("left", -999) >= -1 and r.get("top", -999) >= -1
-              and r.get("right", 999999) <= metrics["innerWidth"] + 1
-              and r.get("bottom", 999999) <= vh + 1)
-        check(ok, f"{label} fully inside viewport (top={r.get('top')}, bottom={r.get('bottom')}, vh={vh})")
-    def _stacked(upper_key, lower_key, label):
-        u, l = _rect(upper_key), _rect(lower_key)
-        check(bool(u) and bool(l) and u.get("bottom", 999999) <= l.get("top", -999) + 1,
-              f"{label} stacked without overlap (bottom={u.get('bottom')} <= top={l.get('top')})")
-    _stacked("headerRect", "probePanelRect", "header -> probe panel")
-    _stacked("headerRect", "probeBtnRect", "header -> probe button (not clipped under header)")
-    _stacked("probePanelRect", "messagesRect", "probe panel -> messages")
-    _stacked("messagesRect", "commandPanelRect", "messages -> command panel")
-    _stacked("commandPanelRect", "composerRect", "command panel -> composer")
-    for _key, _label in (("headerRect", "header"), ("probeBtnRect", "probe button"),
-                         ("probePanelRect", "probe panel"), ("messagesRect", "messages"),
-                         ("commandPanelRect", "command panel"), ("composerRect", "composer"),
-                         ("probeLogRect", "probe output"), ("commandLogRect", "command output")):
-        _inside_viewport(_key, _label)
-    check((_rect("messagesRect").get("height") or 0) >= 100,
-          f"messages keeps a usable height in expanded state (height={_rect('messagesRect').get('height')})")
-    _pp, _pr = _rect("probePanelRect"), _rect("probeLogRect")
-    check(bool(_pp) and bool(_pr) and _pr.get("top", -999) >= _pp.get("top", 999999) - 1
-          and _pr.get("bottom", 999999) <= _pp.get("bottom", -999) + 1,
-          "probe output stays inside its panel")
-    _cp, _cr = _rect("commandPanelRect"), _rect("commandLogRect")
-    check(bool(_cp) and bool(_cr) and _cr.get("top", -999) >= _cp.get("top", 999999) - 1
-          and _cr.get("bottom", 999999) <= _cp.get("bottom", -999) + 1,
-          "command output stays inside its panel")
-    check(metrics.get("probeScrollTop", 0) >= max(0, (metrics.get("probeScrollHeight") or 0) - (metrics.get("probeClientHeight") or 0)) - 2,
+    chat = cap.get("chat") or {}
+    term = cap.get("terminal") or {}
+    probe = cap.get("probe") or {}
+    settings = cap.get("settings") or {}
+    layout = cap.get("layout") or {}
+
+    # Theme
+    check(layout.get("htmlColorScheme") == "dark", "computed color-scheme is dark")
+    for source, key, name in ((layout, "bodyBg", "body"), (layout, "topbarBg", "topbar"),
+                              (chat, "inputBg", "composer input"), (probe, "backgroundColor", "probe output"),
+                              (term, "logBg", "terminal log")):
+        lum = luminance(source.get(key))
+        check(lum is not None and lum < 0.08, f"{name} background is dark (lum={lum})")
+    lum_text = luminance(layout.get("bodyColor"))
+    check(lum_text is not None and lum_text > 0.6, "primary text is near-white")
+    check((layout.get("topbarMarginTop") or 0) >= 10, f"top bar honours top safe area (marginTop={layout.get('topbarMarginTop')})")
+
+    # Navigation / layout
+    check(layout.get("visiblePanelCount") == 1, f"exactly one screen visible at the end (visible={layout.get('visiblePanel')!r})")
+    check(layout.get("titleText") == "الإعدادات", "top bar title follows the visible screen")
+    check((layout.get("docScrollHeight") or 999999) <= (layout.get("innerHeight") or 0) + 1,
+          f"document does not scroll vertically (scrollHeight={layout.get('docScrollHeight')} <= vh {layout.get('innerHeight')})")
+    check((layout.get("docScrollWidth") or 999999) <= (layout.get("innerWidth") or 0), "no horizontal overflow (document)")
+    check((layout.get("bodyScrollWidth") or 999999) <= (layout.get("innerWidth") or 0), "no horizontal overflow (body)")
+    check((layout.get("drawerBtnHeight") or 0) >= 48, "drawer button is at least 48dp tall")
+
+    # Chat
+    check(chat.get("assistantText") == SAMPLE_REPLY, "assistant plain-text reply shows the mocked reply exactly once")
+    check(chat.get("assistantVisibleCount") == 1, "exactly one visible assistant reply")
+    check(chat.get("mineCount") == 2, "both user messages rendered as user bubbles")
+    check(chat.get("errorCount") == 1, "exactly one error bubble from the mocked chat failure")
+    check("رمز الخروج 1" in (chat.get("errorText") or ""), "error bubble shows the exit code prominently")
+    check("FIRST-STDERR-LINE" in (chat.get("errorText") or ""), "error bubble shows the first stderr line")
+    check("التفكير" in (chat.get("activityText") or ""), "activity timeline shows thinking rows")
+    check(chat.get("hasToolGroup") is True, "consecutive tool steps grouped under one collapsible row")
+    check(chat.get("chatHasProbeOrTerminal") is False, "chat screen is free of probe/terminal panels")
+    check(chat.get("sendDisabled") is True, "send stays disabled while the composer is empty")
+    check((chat.get("sendBtnHeight") or 0) >= 48, "send button is at least 48dp tall")
+    check((chat.get("inputHeight") or 0) >= 48, "composer input is at least 48dp tall")
+    check("جاهزة" in (chat.get("envPillText") or ""), "composer env pill reflects the ready environment")
+
+    # Terminal
+    entries = term.get("entries") or []
+    check(len(entries) == 2, f"terminal transcript has exactly the two successful entries (got {len(entries)})")
+    check(bool(entries) and entries[0].startswith("$ echo") and "14" in entries[0] and entries[0].count("[exit=0]") == 1,
+          "terminal success entry shows command once, result and exactly one [exit=0]")
+    check(len(entries) > 1 and "[exit=127]" in entries[1], "terminal nonzero exit is shown as a normal transcript entry")
+    check("FIRST-TERM-STDERR-LINE" in (cap.get("terminalErrorText") or ""), "terminal infrastructure error shows its first line in the RTL error line")
+    check("أُعيد تشغيل جلسة الطرفية" in (term.get("noteText") or ""), "terminal restart note appended to transcript")
+    check(term.get("hintHidden") is True, "terminal empty-hint hides after the first entry")
+    check(term.get("runDisabledWhenEmpty") is True, "terminal run button disabled while the field is empty")
+    check((term.get("runBtnHeight") or 0) >= 48, "terminal run button is at least 48dp tall")
+    check((term.get("inputHeight") or 0) >= 48, "terminal input is at least 48dp tall")
+    check((term.get("restartBtnHeight") or 0) >= 48, "terminal restart button is at least 48dp tall")
+    check(term.get("logDirection") == "ltr" and term.get("logUnicodeBidi") == "isolate", "terminal transcript is LTR bidi-isolated")
+    check((term.get("logScrollWidth") or 999999) <= (term.get("logClientWidth") or 0) + 1, "terminal transcript does not overflow sideways")
+
+    # Probe
+    check((probe.get("probeText") or "").startswith("== uname =="), "probe output starts with the fixed probe")
+    check((probe.get("probeText") or "").count("[exit=0]") == 1, "probe output ends with exactly one [exit=0]")
+    check(probe.get("probeCount") == 1, "exactly one probe output region")
+    check((probe.get("setupChildCount") or 0) >= 2, "Arabic setup progress lines reached the RTL log")
+    check(probe.get("direction") == "ltr" and probe.get("textAlign") == "left" and probe.get("unicodeBidi") == "isolate",
+          "probe output is LTR, left-aligned, bidi-isolated")
+    check(probe.get("overflowWrap") == "anywhere" and "pre-wrap" in (probe.get("whiteSpace") or ""),
+          "probe output wraps anywhere preserving lines")
+    lum_probe_text = luminance(probe.get("color"))
+    check(lum_probe_text is not None and lum_probe_text > 0.5, "probe output text is light on dark")
+    check((probe.get("btnHeight") or 0) >= 48, "probe button is at least 48dp tall")
+    check((probe.get("scrollWidth") or 999999) <= (probe.get("clientWidth") or 0) + 1, "probe output does not overflow sideways")
+    check(probe.get("scrollTop", 0) >= max(0, (probe.get("scrollHeight") or 0) - (probe.get("clientHeight") or 0)) - 2,
           "probe output scrolled to its tail ([exit=N] reachable)")
-    check(metrics.get("commandScrollTop", 0) >= max(0, (metrics.get("commandScrollHeight") or 0) - (metrics.get("commandClientHeight") or 0)) - 2,
-          "command output scrolled to its tail ([exit=N] reachable)")
+
+    # Settings
+    check(settings.get("sectionIds") == ["settings-agents", "settings-providers", "settings-opencode", "settings-linux", "settings-chat", "settings-app"],
+          f"settings renders the six sections in order (got {settings.get('sectionIds')})")
+    check(settings.get("policyChecked") == "direct", "approval-mode selection applied and persisted")
+    check("حُفظت الإعدادات" in (settings.get("policyStatus") or ""), "policy save confirmation shown")
+    check(settings.get("textSizeChecked") == "large" and settings.get("bodyLarge") is True, "large text-size selection applied")
+    check((settings.get("assistantFontSizeAfterLarge") or 0) > (chat.get("assistantFontSize") or 0),
+          f"large text actually grows chat text ({chat.get('assistantFontSize')} -> {settings.get('assistantFontSizeAfterLarge')})")
+    check("ناجح" in (settings.get("connectionResult") or "") and "[exit=0]" in (settings.get("connectionResult") or ""),
+          "connection test shows the real-result format from inside Linux")
+    check("تم مسح جلسة" in (settings.get("resetStatus") or ""), "reset chat session completed after confirmation")
+    check("فُتحت صفحة أذونات" in (settings.get("permissionsStatus") or ""), "open-permissions button reports its result")
+    check(settings.get("appVersion") == "0.6.0", "settings app version is 0.6.0")
+    check("حزمة" in (settings.get("packageCount") or ""), "settings shows the installed-package count")
+    check("جاهز" in (settings.get("agentStatus") or ""), "agents section shows the ready state")
+    check(all(h >= 44 for h in (settings.get("choiceHeights") or [0])), "settings choice rows are at least 44dp tall")
+    check(all(h >= 48 for h in (settings.get("smallBtnHeights") or [0])), "settings buttons are at least 48dp tall")
+    check((settings.get("scrollerScrollWidth") or 999999) <= (settings.get("scrollerClientWidth") or 0) + 1,
+          "settings scroller has no horizontal overflow")
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -446,7 +523,56 @@ def main():
                 page = context.new_page()
                 page.add_init_script(script=INIT_SCRIPT)
                 page.goto(url, wait_until="networkidle")
-                page.wait_for_selector("#probe-btn", state="visible")
+                page.wait_for_selector("#screen-chat", state="visible")
+                page.wait_for_function(
+                    "() => document.getElementById('env-pill').textContent.includes('البيئة جاهزة')"
+                )
+                page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-chat.png"))
+
+                # Drawer -> tools -> terminal.
+                page.click("#drawer-btn")
+                page.wait_for_selector("#drawer", state="visible")
+                page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-drawer.png"))
+                page.click('#drawer .drawer-item[data-nav="tools"]')
+                page.wait_for_selector("#tool-terminal", state="visible")
+                page.click("#tool-terminal")
+                page.wait_for_selector("#screen-terminal", state="visible")
+                page.wait_for_function(
+                    "() => document.getElementById('screen-title').textContent === 'الطرفية'"
+                )
+
+                # Terminal: infra error -> success -> nonzero -> restart.
+                page.fill("#terminal-input", "__TERM_ERROR__ probe")
+                page.click("#terminal-run")
+                page.wait_for_function(
+                    "() => document.getElementById('terminal-error').textContent.includes('FIRST-TERM-STDERR-LINE')"
+                )
+                terminal_error_text = page.evaluate(
+                    "() => document.getElementById('terminal-error').textContent"
+                )
+                page.fill("#terminal-input", "echo $((2+3*4))")
+                page.click("#terminal-run")
+                page.wait_for_function(
+                    "() => Array.from(document.querySelectorAll('.term-entry')).some((e) => e.textContent.includes('[exit=0]'))"
+                )
+                page.fill("#terminal-input", "nosuchcmd-p6")
+                page.click("#terminal-run")
+                page.wait_for_function(
+                    "() => Array.from(document.querySelectorAll('.term-entry')).some((e) => e.textContent.includes('[exit=127]'))"
+                )
+                page.click("#terminal-restart")
+                page.wait_for_function(
+                    "() => { const n = document.querySelector('.term-note'); return n && n.textContent.includes('أُعيد تشغيل'); }"
+                )
+                terminal_cap = page.evaluate(TERMINAL_CAPTURE_JS)
+                page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-terminal.png"))
+
+                # Drawer -> tools -> probe screen.
+                page.click("#drawer-btn")
+                page.wait_for_selector("#drawer", state="visible")
+                page.click('#drawer .drawer-item[data-nav="tools"]')
+                page.click("#tool-probe")
+                page.wait_for_selector("#screen-probe", state="visible")
                 page.wait_for_function(
                     "() => document.getElementById('probe-btn').textContent.includes('فحص OpenCode')"
                 )
@@ -458,44 +584,79 @@ def main():
                 page.wait_for_function(
                     "() => document.querySelectorAll('#setup-log div').length >= 2"
                 )
-                page.fill("#message-input", "رسالة تجريبية للتحقق من المقاسات")
+                probe_cap = page.evaluate(PROBE_CAPTURE_JS)
+                page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-probe.png"))
+
+                # Drawer -> chat: success with timeline, then error.
+                page.click("#drawer-btn")
+                page.wait_for_selector("#drawer", state="visible")
+                page.click('#drawer .drawer-item[data-nav="chat"]')
+                page.wait_for_selector("#screen-chat", state="visible")
+                page.fill("#message-input", "رسالة تجريبية للتحقق من شريط الأنشطة")
                 page.click("#send")
                 page.wait_for_function(
-                    "() => Array.from(document.querySelectorAll('#messages .bubble.mine'))"
-                    ".some((b) => b.textContent.includes('رسالة تجريبية'))"
-                )
-                page.wait_for_function(
-                    "() => { const b = document.querySelector('#messages .bubble.assistant');"
-                    " return b && !b.classList.contains('running') && b.textContent.length > 0; }"
+                    "() => { const b = document.querySelector('#messages .assistant-text');"
+                    " return b && !b.hidden && b.textContent.length > 0;"
+                    " && document.querySelector('#messages .activity-timeline') !== null; }"
                 )
                 page.fill("#message-input", "__CHAT_ERROR__ probe")
                 page.click("#send")
                 page.wait_for_function(
                     "() => document.querySelector('#messages .bubble.error') !== null"
                 )
-                page.fill("#command-input", "__CMD_ERROR__ probe")
-                page.click("#command-run")
+                chat_cap = page.evaluate(CHAT_CAPTURE_JS)
+                page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-chat-done.png"))
+
+                # Drawer -> settings (pinned bottom item): policy, text
+                # size, connection test, reset two-step, permissions.
+                page.click("#drawer-btn")
+                page.wait_for_selector("#drawer", state="visible")
+                page.click("#drawer-settings")
+                page.wait_for_selector("#screen-settings", state="visible")
                 page.wait_for_function(
-                    "() => document.getElementById('command-status').textContent.includes('FIRST-CMD-STDERR-LINE')"
+                    "() => document.getElementById('set-package-count').textContent.includes('حزمة')"
                 )
-                command_error_text = page.evaluate(
-                    "() => document.getElementById('command-status').textContent"
-                )
-                page.fill("#command-input", "echo $((2+3*4))")
-                page.click("#command-run")
+                page.check('input[name="text-size"][value="large"]')
                 page.wait_for_function(
-                    "() => { const p = document.getElementById('command-log');"
-                    " return !p.hidden && p.textContent.includes('[exit=0]'); }"
+                    "() => document.body.classList.contains('text-large')"
+                    " && document.getElementById('textsize-status').textContent.includes('حُفظت')"
                 )
-                metrics = page.evaluate(METRICS_JS)
-                metrics["commandErrorText"] = command_error_text
-                shot = SHOT_DIR / f"ui-{width}x{height}.png"
-                page.screenshot(path=str(shot))
-                print(f"[{label}] metrics: " + json.dumps(
-                    {k: v for k, v in metrics.items() if k not in ("probeText", "commandText")},
-                    ensure_ascii=False, sort_keys=True))
-                print(f"[{label}] screenshot: {shot}")
-                dynamic_checks(metrics, label, failures)
+                page.check('input[name="policy-mode"][value="direct"]')
+                page.wait_for_function(
+                    "() => document.getElementById('policy-status').textContent.includes('حُفظت')"
+                )
+                page.click("#connection-test-btn")
+                page.wait_for_function(
+                    "() => document.getElementById('connection-result').textContent.includes('ناجح')"
+                )
+                page.click("#reset-chat-btn")
+                page.wait_for_selector("#reset-confirm", state="visible")
+                page.click("#reset-cancel-btn")
+                page.wait_for_selector("#reset-confirm", state="hidden")
+                page.click("#reset-chat-btn")
+                page.click("#reset-confirm-btn")
+                page.wait_for_function(
+                    "() => document.getElementById('reset-status').textContent.includes('تم مسح جلسة')"
+                )
+                page.click("#open-permissions-btn")
+                page.wait_for_function(
+                    "() => document.getElementById('permissions-status').textContent.includes('فُتحت صفحة أذونات')"
+                )
+                settings_cap = page.evaluate(SETTINGS_CAPTURE_JS)
+                layout_cap = page.evaluate(LAYOUT_CAPTURE_JS)
+                page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-settings.png"))
+
+                cap = {
+                    "chat": chat_cap,
+                    "terminal": terminal_cap,
+                    "terminalErrorText": terminal_error_text,
+                    "probe": probe_cap,
+                    "settings": settings_cap,
+                    "layout": layout_cap,
+                }
+                print(f"[{label}] captures: " + json.dumps(cap, ensure_ascii=False, sort_keys=True)[:3000])
+                print(f"[{label}] screenshots: {SHOT_DIR} (ui-{width}x{height}-*.png)")
+                dynamic_checks(cap, label, failures)
                 context.close()
             browser.close()
     finally:

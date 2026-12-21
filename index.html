@@ -4,39 +4,204 @@
     <meta charset="UTF-8" />
     <!-- Dark from the very first frame: this inline style paints before
          the bundled stylesheet loads, so there is no white flash. -->
-    <style>html,body{background:#0c1118;color-scheme:dark}</style>
+    <style>html,body{background:#0b0d10;color-scheme:dark}</style>
     <link rel="stylesheet" href="/src/styles.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#0c1118" />
+    <meta name="theme-color" content="#0b0d10" />
     <title>OpenCode Rust</title>
     <script type="module" src="/src/main.js" defer></script>
   </head>
   <body>
-    <main class="app">
-      <header class="header">
-        <h1>OpenCode Rust</h1>
-        <p>مرحلة 5ب — محادثة OpenCode وأوامر Linux حرة بلا روت هاتف. الفحص بالأعلى.</p>
+    <main class="app" id="app">
+      <header class="topbar">
+        <button id="drawer-btn" class="icon-btn" type="button" aria-label="فتح القائمة الجانبية" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          <span>القائمة</span>
+        </button>
+        <div class="topbar-titles">
+          <h1 id="screen-title">المحادثة</h1>
+          <p id="screen-subtitle">مرحلة 6 — OpenCode الحقيقي داخل Linux معزول، بلا روت هاتف</p>
+        </div>
       </header>
-      <section class="probe-panel">
-        <p id="probe-status">جارٍ التحقق من حالة البيئة...</p>
-        <button id="probe-btn" type="button">إعداد لينكس وتشغيل فحص OpenCode</button>
-        <div id="setup-log" class="setup-log" dir="rtl" hidden></div>
-        <pre id="probe-log" class="command-output" dir="ltr" hidden></pre>
-      </section>
-      <section id="messages" class="messages" aria-live="polite"></section>
-      <section class="command-panel">
-        <p>أوامر حرة داخل Linux المعزول بلا روت هاتف. كل أمر مستقل من /root؛ cd والمتغيرات لا تستمر بين الأوامر. المهلة 180 ثانية.</p>
-        <form id="command-form" class="command-form">
-          <input id="command-input" type="text" dir="ltr" placeholder="echo $((2+3*4))" autocomplete="off" />
-          <button id="command-run" type="submit">تشغيل الأمر</button>
+
+      <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+      <aside id="drawer" class="drawer" aria-label="القائمة الجانبية" hidden>
+        <div class="drawer-head">
+          <span class="drawer-brand">OpenCode Rust</span>
+          <button id="drawer-close" class="drawer-close" type="button" aria-label="إغلاق القائمة">إغلاق</button>
+        </div>
+        <nav class="drawer-nav">
+          <button class="drawer-item selected" type="button" data-nav="chat">المحادثة</button>
+          <button class="drawer-item" type="button" data-nav="tools">الأدوات</button>
+        </nav>
+        <div class="drawer-foot">
+          <button id="drawer-settings" class="drawer-item" type="button" data-nav="settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
+            <span>الإعدادات</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- CHAT SCREEN: messages + activity timeline + composer only. -->
+      <section id="screen-chat" class="screen" data-panel="chat">
+        <div id="messages" class="messages" aria-live="polite"></div>
+        <form id="composer" class="composer">
+          <div class="composer-status">
+            <span id="env-pill" class="env-pill">جارٍ التحقق من البيئة...</span>
+            <span class="composer-status-note">OpenCode الحقيقي داخل Linux المعزول — بلا روت هاتف</span>
+          </div>
+          <div class="composer-row">
+            <input id="message-input" type="text" dir="auto" placeholder="اكتب رسالة إلى OpenCode..." autocomplete="off" />
+            <button id="send" type="submit">إرسال</button>
+          </div>
         </form>
-        <p id="command-status" class="command-status" dir="rtl" hidden></p>
-        <pre id="command-log" class="command-output" dir="ltr" hidden></pre>
       </section>
-      <form id="composer" class="composer">
-        <input id="message-input" type="text" dir="auto" placeholder="اكتب رسالة إلى OpenCode..." autocomplete="off" />
-        <button id="send" type="submit">إرسال</button>
-      </form>
+
+      <!-- TOOLS SCREEN: extensible tool cards. -->
+      <section id="screen-tools" class="screen" data-panel="tools" hidden>
+        <div class="scroll-area">
+          <p class="screen-intro">أدوات تعمل داخل بيئة Linux المعزولة داخل التطبيق. كل أداة هنا بطاقة مستقلة تفتح شاشتها الخاصة.</p>
+          <button id="tool-terminal" class="tool-card" type="button">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/></svg></span>
+            <span class="tool-text"><strong>الطرفية</strong><small>جلسة Linux دائمة — cd والمتغيرات تستمر بين الأوامر</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          <button id="tool-probe" class="tool-card" type="button">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-3.8-3.8M11 8.5v2.5l1.8 1.2"/></svg></span>
+            <span class="tool-text"><strong>فحص البيئة</strong><small>إعداد Linux وOpenCode لأول مرة، وتشغيل فحص OpenCode الحقيقي</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          <p class="screen-hint">أدوات جديدة تُضاف لاحقاً هنا كبطاقات من نفس الشكل، دون تغيير القائمة الجانبية.</p>
+        </div>
+      </section>
+
+      <!-- TERMINAL SCREEN: one persistent guest shell session. -->
+      <section id="screen-terminal" class="screen" data-panel="terminal" hidden>
+        <div class="terminal-bar">
+          <span id="terminal-state">جلسة الطرفية تبدأ عند أول أمر — cd والمتغيرات تستمر داخل الجلسة</span>
+          <button id="terminal-restart" class="small-btn" type="button">إعادة تشغيل الطرفية</button>
+        </div>
+        <div id="terminal-log" class="terminal-log" dir="ltr">
+          <p id="terminal-hint" class="terminal-hint" dir="rtl">اكتب أمراً بالأسفل وشغّله. مثال: pwd ثم cd /tmp ثم pwd — المجلد سيستمر داخل هذه الجلسة.</p>
+        </div>
+        <p id="terminal-error" class="error-line" dir="rtl" hidden></p>
+        <form id="terminal-form" class="terminal-form">
+          <input id="terminal-input" type="text" dir="ltr" placeholder="pwd" autocomplete="off" />
+          <button id="terminal-run" type="submit">تشغيل</button>
+        </form>
+      </section>
+
+      <!-- PROBE SCREEN. -->
+      <section id="screen-probe" class="screen" data-panel="probe" hidden>
+        <div class="scroll-area">
+          <p id="probe-status">جارٍ التحقق من حالة البيئة...</p>
+          <button id="probe-btn" class="action-btn" type="button">إعداد لينكس وتشغيل فحص OpenCode</button>
+          <div id="setup-log" class="setup-log" dir="rtl" hidden></div>
+          <pre id="probe-log" class="command-output" dir="ltr" hidden></pre>
+          <p class="screen-hint">نتيجة الفحص تظهر هنا مرة واحدة فقط: uname و id و opencode --version و opencode --help داخل بيئة Linux المعزولة (proot، بلا روت هاتف).</p>
+        </div>
+      </section>
+
+      <!-- SETTINGS SCREEN: six sections, states/info/policy in batch 1. -->
+      <section id="screen-settings" class="screen" data-panel="settings" hidden>
+        <div class="scroll-area settings-scroll" id="settings-scroll">
+          <p id="settings-load-error" class="error-line" dir="rtl" hidden></p>
+
+          <section class="settings-section" id="settings-agents">
+            <h2>الوكلاء</h2>
+            <div class="settings-card">
+              <div class="info-row"><span>OpenCode</span><strong id="set-agent-status">جارٍ التحميل...</strong></div>
+              <p class="settings-note">وكيل المحادثة الحقيقي داخل بيئة Linux. وكلاء إضافيون يظهرون لاحقاً هنا كبطاقات بنفس الشكل.</p>
+              <button id="agent-opencode-open" class="small-btn" type="button">فتح قسم OpenCode</button>
+            </div>
+            <fieldset class="choice-group">
+              <legend>وضع موافقة الوكيل</legend>
+              <label class="choice"><input type="radio" name="policy-mode" value="always" /><span><strong>اسأل قبل كل إجراء</strong><small>لا ينفّذ الوكيل كتابة أو شبكة أو تثبيتاً إلا بعد موافقتك كل مرة</small></span></label>
+              <label class="choice"><input type="radio" name="policy-mode" value="sensitive" /><span><strong>اسأل قبل الإجراءات الحساسة فقط — الافتراضي</strong><small>القراءة داخل Linux مُوافق عليها مسبقاً؛ الكتابة والشبكة والتثبيت والحذف والتحديث بموافقتك</small></span></label>
+              <label class="choice"><input type="radio" name="policy-mode" value="direct" /><span><strong>نفّذ مباشرة داخل Linux المعزول</strong><small>بلا أسئلة — الصلاحيات الكاملة هنا تعني fake-root داخل عزلة Linux فقط، وليس روت الهاتف</small></span></label>
+            </fieldset>
+            <p id="policy-status" class="settings-status" dir="rtl"></p>
+            <p class="settings-note">روت الهاتف/KernelSU: <strong>متوقف</strong> — لا يحاول التطبيق أي su. أي روت حقيقي لاحقاً يكون فقط عندما تطلب أنت ذلك أو تمنح الإذن بنفسك في KernelSU ثم تقوله في المحادثة أو تضغط زراً فيها.</p>
+          </section>
+
+          <section class="settings-section" id="settings-providers">
+            <h2>المزودون</h2>
+            <div class="settings-card">
+              <div class="info-row"><span>OpenCode المجاني داخل OpenCode نفسه</span><strong id="set-provider-status">بلا مفتاح ولا حساب</strong></div>
+              <p class="settings-note">النماذج المجانية تُستخدم من داخل OpenCode نفسه فقط. مزودون بمفاتيح خارجية يأتون لاحقاً بمفتاحك أنت — لا مفاتيح مضمّنة في التطبيق أبداً.</p>
+              <button id="connection-test-btn" class="small-btn" type="button">اختبار الاتصال من داخل Linux</button>
+              <pre id="connection-result" class="command-output" dir="ltr" hidden></pre>
+            </div>
+          </section>
+
+          <section class="settings-section" id="settings-opencode">
+            <h2>OpenCode</h2>
+            <div class="settings-card">
+              <div class="info-row"><span>الحالة</span><strong id="set-oc-status">جارٍ التحميل...</strong></div>
+              <div class="info-row"><span>الإصدار</span><strong id="set-oc-version">2.4.3</strong></div>
+              <div class="info-row"><span>المسار داخل البيئة</span><strong dir="ltr">/usr/local/bin/opencode</strong></div>
+              <p class="settings-note">زرا تثبيت OpenCode وتحديثه إلى آخر إصدار يعمل في بيئتنا يأتيان في الدفعة الثانية مع نسخة احتياطية واسترجاع — لا أزرار ميتة هنا.</p>
+            </div>
+          </section>
+
+          <section class="settings-section" id="settings-linux">
+            <h2>بيئة Linux</h2>
+            <div class="settings-card">
+              <div class="info-row"><span>النظام</span><strong id="set-linux-version">Ubuntu 24.04.5 · arm64</strong></div>
+              <div class="info-row"><span>الحزم المثبتة</span><strong id="set-package-count">—</strong></div>
+              <div class="info-row"><span>حجم البيئة</span><strong id="set-rootfs-size">—</strong></div>
+              <div class="info-row"><span>حجم OpenCode</span><strong id="set-opencode-size">—</strong></div>
+              <p class="settings-note">قائمة الحزم والبحث وإزالة حزمة أو تحديثها تأتي في الدفعة الثانية مع تأكيدات وحماية للحزم الأساسية.</p>
+            </div>
+          </section>
+
+          <section class="settings-section" id="settings-chat">
+            <h2>المحادثة والبيانات</h2>
+            <div class="settings-card">
+              <div class="info-row"><span>حالة البيئة</span><strong id="set-env-status">جارٍ التحميل...</strong></div>
+              <button id="reset-chat-btn" class="small-btn danger" type="button">مسح جلسة المحادثة</button>
+              <div id="reset-confirm" class="reset-confirm" hidden>
+                <p>مسح جلسة OpenCode يعني أن تبدأ المحادثة القادمة من الصفر. هذا لا يمس البيئة نفسها. متأكد؟</p>
+                <div class="reset-actions">
+                  <button id="reset-confirm-btn" class="small-btn danger" type="button">نعم، امسح الجلسة</button>
+                  <button id="reset-cancel-btn" class="small-btn" type="button">إلغاء</button>
+                </div>
+              </div>
+              <p id="reset-status" class="settings-status" dir="rtl"></p>
+            </div>
+          </section>
+
+          <section class="settings-section" id="settings-app">
+            <h2>التطبيق</h2>
+            <div class="settings-card">
+              <div class="info-row"><span>الاسم</span><strong>OpenCode Rust</strong></div>
+              <div class="info-row"><span>الإصدار</span><strong id="set-app-version">0.6.0</strong></div>
+              <div class="info-row"><span>الحزمة</span><strong dir="ltr">com.comndan.opcoderust</strong></div>
+              <div class="info-row"><span>المنصة</span><strong>arm64-v8a</strong></div>
+              <div class="info-row"><span>الوضع</span><strong>مظلم داكن دائماً</strong></div>
+              <div class="info-row"><span>ملفات التحميل المؤقتة</span><strong id="set-cache-size">—</strong></div>
+            </div>
+            <div class="settings-card">
+              <h3>أذونات Android</h3>
+              <div class="info-row"><span>الإنترنت</span><strong>مفعّل — مطلوب لعمل OpenCode</strong></div>
+              <div class="info-row"><span>ملفات الهاتف</span><strong>غير ممنوح — التخزين خاص داخل التطبيق فقط</strong></div>
+              <div class="info-row"><span>الإشعارات</span><strong>غير مطلوب</strong></div>
+              <button id="open-permissions-btn" class="small-btn" type="button">فتح أذونات التطبيق في Android</button>
+              <p id="permissions-status" class="settings-status" dir="rtl"></p>
+            </div>
+            <div class="settings-card">
+              <h3>آخر خطأ مسجّل</h3>
+              <pre id="set-last-error" class="last-error" dir="auto">لا أخطاء مسجّلة بعد.</pre>
+            </div>
+            <fieldset class="choice-group">
+              <legend>حجم نص الواجهة</legend>
+              <label class="choice"><input type="radio" name="text-size" value="normal" /><span><strong>عادي</strong></span></label>
+              <label class="choice"><input type="radio" name="text-size" value="large" /><span><strong>كبير</strong><small>يكبّر نص المحادثة والإعدادات فوراً</small></span></label>
+            </fieldset>
+            <p id="textsize-status" class="settings-status" dir="rtl"></p>
+          </section>
+        </div>
+      </section>
     </main>
   </body>
 </html>

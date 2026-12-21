@@ -1,10 +1,12 @@
-//! Phases 3a-3b: run the REAL OpenCode binary on-device, from inside this
+//! Phases 3a-6: run the REAL OpenCode binary on-device, from inside this
 //! Tauri/Rust app, in an isolated proot-style Linux userspace.
 //! Phase 4 adds real chat: the composer sends to `opencode run` headlessly
 //! inside the same provisioned rootfs (free models inside OpenCode itself;
 //! no keys, no accounts, no client impersonation). The phase 3a fixed
 //! probe is unchanged; 3b stabilized signing, preserved the provisioned
-//! rootfs across app updates, and fixed the dark safe-area UI.
+//! rootfs across app updates, and fixed the dark safe-area UI. Phase 6
+//! separates chat/tools/probe/settings screens and replaces the one-shot
+//! command panel with a TRUE persistent guest shell session.
 //!
 //! Bundled proot (in the APK as native libraries; see THIRD_PARTY.md and
 //! the Android workflow) runs a pinned Ubuntu Base rootfs extracted into
@@ -13,25 +15,26 @@
 //! (uname/id/opencode --version/opencode --help) proves it runs and its
 //! real output goes to the chat screen.
 //!
-//! Phase 5 adds free one-shot Linux commands: the user's own text is
-//! passed as a single argument to the GUEST shell (`/bin/sh -c`) inside
-//! the same proot rootfs (never to a host shell), with the same clean
-//! env and DNS repair, a bounded timeout and bounded output. Each
-//! command runs independently from the guest workdir; no shell session
-//! persists between commands.
+//! Phase 6 terminal: ONE persistent guest `/bin/sh` is spawned lazily
+//! inside the same proot rootfs (clean env + DNS repair) and user lines
+//! go only to its stdin. A unique sentinel printed after each line
+//! reports `$?`; cd/env therefore persist in-session. This replaces the
+//! phase-5 one-shot command panel (no relabeled one-shot is shipped).
 //!
 //! NOT here: file editing/manager, MCP/plugins, accounts/keys, and any
 //! root/su/KernelSU. Downloads are SHA-256 verified before anything is
 //! unpacked or executed.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 // Pinned official artifacts (see THIRD_PARTY.md for provenance/licenses).
@@ -66,12 +69,13 @@ const PROGRESS_EVENT: &str = "setup://progress";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
 const CHAT_TIMEOUT: Duration = Duration::from_secs(180);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
-/// Free commands: cap what is read from each guest stream (the reader
-/// keeps draining past the cap so the guest never blocks on a full
-/// pipe), cap the user's command text, and cap what is shown.
+/// Persistent terminal: cap what is captured for one command (the
+/// reader keeps draining past the cap so the guest never blocks on a
+/// full pipe), cap the user's command text, and cap what is shown.
 const COMMAND_CAPTURE_MAX_BYTES: usize = 1024 * 1024;
 const COMMAND_MAX_CHARS: usize = 4000;
 const COMMAND_OUTPUT_MAX_CHARS: usize = 12000;
+const TERMINAL_RESTART_MESSAGE: &str = "أُعيد تشغيل جلسة الطرفية من /root.";
 // Downloads: allow slow connections, but not an endless trickle.
 const DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
 
@@ -81,9 +85,52 @@ pub struct ProbeStatus {
     detail: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct ChatReply {
     text: String,
+    activities: Vec<ChatActivity>,
+}
+
+/// One honest activity step parsed from the real OpenCode NDJSON
+/// stream (thinking step, tool invocation, or provider retry). The UI
+/// never invents thinking text: this is only filled from real events.
+#[derive(Serialize, Clone, Debug)]
+pub struct ChatActivity {
+    kind: String,
+    label: String,
+    detail: String,
+    duration_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct SettingsSnapshot {
+    installed: bool,
+    detail: String,
+    ubuntu_version: String,
+    opencode_version: String,
+    app_version: String,
+    rootfs_bytes: u64,
+    opencode_bytes: u64,
+    cache_bytes: u64,
+    package_count: usize,
+    last_error: String,
+    policy_mode: String,
+    text_size: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct AppSettings {
+    policy_mode: String,
+    text_size: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            policy_mode: "sensitive".to_string(),
+            text_size: "normal".to_string(),
+        }
+    }
 }
 
 /// Parsed `opencode run --format json` NDJSON output.
@@ -92,6 +139,7 @@ struct ParsedChat {
     session_id: Option<String>,
     error: Option<String>,
     last_retry: Option<String>,
+    activities: Vec<ChatActivity>,
 }
 
 struct Paths {
@@ -101,6 +149,8 @@ struct Paths {
     opencode_tgz: PathBuf,
     marker: PathBuf,
     chat_session: PathBuf,
+    settings_file: PathBuf,
+    last_error_file: PathBuf,
     proot_tmp: PathBuf,
     native_dir: PathBuf,
 }
@@ -180,6 +230,8 @@ fn collect_paths(app: &AppHandle) -> Result<Paths, String> {
         opencode_tgz: linux_home.join("cache/opencode.tgz"),
         marker: linux_home.join(".opencode-rust-ready"),
         chat_session: linux_home.join("chat-session.txt"),
+        settings_file: linux_home.join("settings.json"),
+        last_error_file: linux_home.join("last-error.txt"),
         proot_tmp: linux_home.join("proot-tmp"),
         native_dir,
     })
@@ -201,11 +253,172 @@ fn probe_status(app: AppHandle) -> Result<ProbeStatus, String> {
     })
 }
 
+
+fn valid_policy_mode(mode: &str) -> bool {
+    matches!(mode, "always" | "sensitive" | "direct")
+}
+
+fn valid_text_size(size: &str) -> bool {
+    matches!(size, "normal" | "large")
+}
+
+fn load_app_settings(paths: &Paths) -> AppSettings {
+    let mut settings = fs::read_to_string(&paths.settings_file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<AppSettings>(&text).ok())
+        .unwrap_or_default();
+    if !valid_policy_mode(&settings.policy_mode) {
+        settings.policy_mode = "sensitive".to_string();
+    }
+    if !valid_text_size(&settings.text_size) {
+        settings.text_size = "normal".to_string();
+    }
+    settings
+}
+
+fn save_app_settings(paths: &Paths, settings: &AppSettings) -> Result<(), String> {
+    if let Some(parent) = paths.settings_file.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("تعذّر إنشاء مجلد حفظ الإعدادات: {e}"))?;
+    }
+    let text = serde_json::to_string(settings)
+        .map_err(|e| format!("تعذّر تجهيز الإعدادات للحفظ: {e}"))?;
+    fs::write(&paths.settings_file, text)
+        .map_err(|e| format!("تعذّر حفظ الإعدادات داخل التطبيق: {e}"))
+}
+
+fn remember_last_error(app: &AppHandle, message: &str) {
+    if let Ok(paths) = collect_paths(app) {
+        if let Some(parent) = paths.last_error_file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&paths.last_error_file, message);
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        let kind = meta.file_type();
+        if kind.is_dir() {
+            if let Ok(entries) = fs::read_dir(&current) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if kind.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn installed_package_count(rootfs: &Path) -> usize {
+    let status = rootfs.join("var/lib/dpkg/status");
+    fs::read_to_string(status)
+        .map(|text| text.lines().filter(|line| line.starts_with("Package:")).count())
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+fn settings_snapshot(app: AppHandle) -> Result<SettingsSnapshot, String> {
+    let paths = collect_paths(&app)?;
+    let installed = paths.is_installed();
+    let settings = load_app_settings(&paths);
+    let last_error = fs::read_to_string(&paths.last_error_file)
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    Ok(SettingsSnapshot {
+        installed,
+        detail: if installed {
+            "بيئة لينكس وOpenCode جاهزان داخل التطبيق.".to_string()
+        } else {
+            "البيئة غير مُعدّة بعد — أكمل الإعداد مرة واحدة من شاشة فحص البيئة.".to_string()
+        },
+        ubuntu_version: UBUNTU_VERSION.to_string(),
+        opencode_version: OPENCODE_VERSION.to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        rootfs_bytes: dir_size_bytes(&paths.rootfs),
+        opencode_bytes: fs::metadata(paths.opencode_bin()).map(|m| m.len()).unwrap_or(0),
+        cache_bytes: dir_size_bytes(&paths.cache_dir),
+        package_count: installed_package_count(&paths.rootfs),
+        last_error: if last_error.is_empty() {
+            "لا أخطاء مسجّلة بعد.".to_string()
+        } else {
+            last_error
+        },
+        policy_mode: settings.policy_mode,
+        text_size: settings.text_size,
+    })
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, policy_mode: String, text_size: String) -> Result<String, String> {
+    if !valid_policy_mode(&policy_mode) || !valid_text_size(&text_size) {
+        return Err("قيمة إعدادات غير معروفة.".to_string());
+    }
+    let paths = collect_paths(&app)?;
+    save_app_settings(
+        &paths,
+        &AppSettings {
+            policy_mode,
+            text_size,
+        },
+    )?;
+    Ok("حُفظت الإعدادات داخل التطبيق.".to_string())
+}
+
+#[tauri::command]
+fn reset_chat_session(app: AppHandle) -> Result<String, String> {
+    let paths = collect_paths(&app)?;
+    if paths.chat_session.exists() {
+        fs::remove_file(&paths.chat_session)
+            .map_err(|e| format!("تعذّر مسح جلسة المحادثة: {e}"))?;
+    }
+    Ok("تم مسح جلسة محادثة OpenCode. ستُنشأ جلسة جديدة عند الرسالة التالية.".to_string())
+}
+
+#[tauri::command]
+fn open_app_permissions(app: AppHandle) -> Result<String, String> {
+    let package = app.config().identifier.clone();
+    let target = format!("package:{package}");
+    let status = Command::new("/system/bin/am")
+        .args([
+            "start",
+            "-a",
+            "android.settings.APPLICATION_DETAILS_SETTINGS",
+            "-d",
+            &target,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("تعذّر فتح صفحة أذونات التطبيق في Android: {e}"))?;
+    if status.success() {
+        Ok("فُتحت صفحة أذونات التطبيق في إعدادات Android.".to_string())
+    } else {
+        Err("تعذّر فتح صفحة أذونات التطبيق من داخل التطبيق. افتحها يدوياً من إعدادات التطبيق في Android.".to_string())
+    }
+}
+
 #[tauri::command]
 async fn setup_and_probe(app: AppHandle) -> Result<String, String> {
+    let error_app = app.clone();
     match tauri::async_runtime::spawn_blocking(move || setup_and_probe_blocking(&app)).await {
-        Ok(result) => result,
-        Err(e) => Err(format!("تعطّل عمل الإعداد في الخلفية: {e}")),
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => {
+            remember_last_error(&error_app, &e);
+            Err(e)
+        }
+        Err(e) => {
+            let message = format!("تعطّل عمل الإعداد في الخلفية: {e}");
+            remember_last_error(&error_app, &message);
+            Err(message)
+        }
     }
 }
 
@@ -847,7 +1060,8 @@ fn extract_error_message(event: &serde_json::Value) -> String {
 
 /// Parse `opencode run --format json` NDJSON: concatenate text parts
 /// (latest text per part id, in first-seen order), remember the session
-/// id, and capture the first error event if any.
+/// id, capture the first error event if any, and collect honest activity
+/// steps (thinking/tool/retry) from real events only.
 fn parse_chat_output(stdout: &str) -> ParsedChat {
     let mut order: Vec<String> = Vec::new();
     let mut texts: std::collections::HashMap<String, String> =
@@ -855,6 +1069,8 @@ fn parse_chat_output(stdout: &str) -> ParsedChat {
     let mut session_id: Option<String> = None;
     let mut error: Option<String> = None;
     let mut last_retry: Option<String> = None;
+    let mut activities: Vec<ChatActivity> = Vec::new();
+    let mut open_step_start: Option<i64> = None;
     for line in stdout.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -864,8 +1080,10 @@ fn parse_chat_output(stdout: &str) -> ParsedChat {
                 session_id = Some(s.to_string());
             }
         }
-        match value.get("type").and_then(|v| v.as_str()) {
-            Some("text") => {
+        let timestamp = value.get("timestamp").and_then(|v| v.as_i64());
+        let event_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match event_type {
+            "text" => {
                 if let Some(part) = value.get("part") {
                     let id = part
                         .get("id")
@@ -883,19 +1101,89 @@ fn parse_chat_output(stdout: &str) -> ParsedChat {
                     texts.insert(id, text);
                 }
             }
-            Some("error") => {
+            "error" => {
                 if error.is_none() {
                     error = Some(extract_error_message(&value));
                 }
             }
-            Some("retry") => {
+            "retry" => {
                 // Provider-reachability retries, e.g. the DNS failure
                 // "Can't reach opencode.ai ... getaddrinfo EAI_AGAIN".
                 // Keep the latest one: on timeout it is the reason the
-                // send never produced a reply.
+                // send never produced a reply. Consecutive retries are
+                // coalesced into one activity row.
                 let msg = extract_error_message(&value);
                 if !msg.trim().is_empty() {
-                    last_retry = Some(msg);
+                    last_retry = Some(msg.clone());
+                    if let Some(last) = activities.last_mut().filter(|a| a.kind == "retry") {
+                        last.detail = msg;
+                    } else if activities.len() < 24 {
+                        activities.push(ChatActivity {
+                            kind: "retry".to_string(),
+                            label: "إعادة الاتصال".to_string(),
+                            detail: msg,
+                            duration_ms: None,
+                        });
+                    }
+                }
+            }
+            "step_start" => {
+                open_step_start = timestamp;
+            }
+            "step_finish" => {
+                let duration_ms = match (open_step_start, timestamp) {
+                    (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
+                    _ => None,
+                };
+                open_step_start = None;
+                let reasoning = value
+                    .pointer("/part/tokens/reasoning")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| value.pointer("/tokens/reasoning").and_then(|v| v.as_u64()));
+                let detail = match reasoning {
+                    Some(0) | None => String::new(),
+                    Some(n) => format!("رموز التفكير: {n}"),
+                };
+                if activities.len() < 24 {
+                    activities.push(ChatActivity {
+                        kind: "thinking".to_string(),
+                        label: "التفكير".to_string(),
+                        detail,
+                        duration_ms,
+                    });
+                }
+            }
+            other if other.contains("tool") => {
+                let part = value.get("part");
+                let name = part
+                    .and_then(|part| part.get("tool").or_else(|| part.get("name")))
+                    .or_else(|| value.get("tool").or_else(|| value.get("name")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut detail_parts: Vec<String> = Vec::new();
+                if let Some(status) = part.and_then(|part| part.pointer("/state/status"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    detail_parts.push(status.to_string());
+                }
+                if let Some(input) = part.and_then(|part| part.pointer("/state/input")) {
+                    let rendered = input.to_string();
+                    detail_parts.push(rendered.chars().take(400).collect());
+                }
+                if activities.len() < 24 {
+                    activities.push(ChatActivity {
+                        kind: "tool".to_string(),
+                        label: if name.is_empty() {
+                            "تشغيل أداة".to_string()
+                        } else {
+                            format!("تشغيل {name}")
+                        },
+                        detail: detail_parts.join(" · "),
+                        duration_ms: None,
+                    });
                 }
             }
             _ => {}
@@ -912,6 +1200,7 @@ fn parse_chat_output(stdout: &str) -> ParsedChat {
         session_id,
         error,
         last_retry,
+        activities,
     }
 }
 
@@ -948,7 +1237,7 @@ fn chat_send_blocking(app: &AppHandle, raw_text: &str) -> Result<ChatReply, Stri
     let paths = collect_paths(app)?;
     if !paths.is_installed() {
         return Err(
-            "بيئة لينكس وOpenCode ليست جاهزة بعد في هذا التطبيق. اضغط زر «إعداد لينكس وتشغيل فحص OpenCode» أولاً حتى يكتمل التجهيز، ثم أعد إرسال رسالتك."
+            "بيئة لينكس وOpenCode ليست جاهزة بعد في هذا التطبيق. افتح «الأدوات ← فحص البيئة» واضغط زر «إعداد لينكس وتشغيل فحص OpenCode» أولاً حتى يكتمل التجهيز، ثم أعد إرسال رسالتك."
                 .to_string(),
         );
     }
@@ -1029,14 +1318,26 @@ fn chat_send_blocking(app: &AppHandle, raw_text: &str) -> Result<ChatReply, Stri
     if reply.is_empty() {
         return Err(format!("لم يصل رد نصي من OpenCode.\n{}", detail));
     }
-    Ok(ChatReply { text: reply })
+    Ok(ChatReply {
+        text: reply,
+        activities: parsed.activities,
+    })
 }
 
 #[tauri::command]
 async fn chat_send(app: AppHandle, text: String) -> Result<ChatReply, String> {
+    let error_app = app.clone();
     match tauri::async_runtime::spawn_blocking(move || chat_send_blocking(&app, &text)).await {
-        Ok(result) => result,
-        Err(e) => Err(format!("تعطّل عمل المحادثة في الخلفية: {e}")),
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => {
+            remember_last_error(&error_app, &e);
+            Err(e)
+        }
+        Err(e) => {
+            let message = format!("تعطّل عمل المحادثة في الخلفية: {e}");
+            remember_last_error(&error_app, &message);
+            Err(message)
+        }
     }
 }
 
@@ -1103,41 +1404,423 @@ fn format_command_output(command: &str, cap: &CapturedOutput) -> String {
     text
 }
 
-/// Phase 5 free Linux command: run ONE user command, one-shot, inside
-/// the already-provisioned proot rootfs. The user text is the agenda
-/// by design: it is passed as a single argument to the GUEST shell
-/// (`/bin/sh -c <command>` as argv via `guest_command`, which also
-/// repairs the guest DNS config and uses the same clean env and
-/// workdir). It never goes through a host shell and is never
-/// concatenated into a host command. No phone root/su/KernelSU and no
-/// phone files: proot bindings are exactly the existing ones. Each
-/// command starts fresh in /root (HOME=/root), so cd/env changes do
-/// not persist between commands.
-fn linux_command_blocking(app: &AppHandle, raw_command: &str) -> Result<String, String> {
+/// How long the in-Linux connection test may take.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One TRUE persistent guest shell session for the terminal screen.
+/// The guest `/bin/sh` is exec'd directly by proot (no host shell);
+/// user lines go only to its stdin, and a unique sentinel line after
+/// each input reports `$?`, so cd/env changes persist for the life
+/// of the session exactly like a real terminal.
+struct TerminalSession {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<String>,
+}
+
+/// The single lazily-spawned terminal session (None until first use,
+/// and again after exit/timeout/restart cleanup).
+static TERMINAL: OnceLock<Mutex<Option<TerminalSession>>> = OnceLock::new();
+/// Host pid of the session's proot child, so restart can signal it
+/// while a command run holds the session lock.
+static TERMINAL_PID: AtomicU32 = AtomicU32::new(0);
+/// Set by restart to interrupt a running command promptly.
+static TERMINAL_STOP: AtomicBool = AtomicBool::new(false);
+/// Monotonic counter making every exit sentinel unique.
+static TERMINAL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn terminal_lock() -> &'static Mutex<Option<TerminalSession>> {
+    TERMINAL.get_or_init(|| Mutex::new(None))
+}
+
+fn next_sentinel_token() -> String {
+    let n = TERMINAL_COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("__OPCODE_RUST_EXIT_{}_{}__", std::process::id(), n)
+}
+
+/// Parse a sentinel line printed by the guest shell right after the
+/// user's input: `<token>:<exit-code>`. A user command merely
+/// printing similar text cannot forge the per-command token.
+fn parse_sentinel(line: &str, token: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let suffix = trimmed.strip_prefix(token)?.strip_prefix(':')?.trim();
+    if suffix.is_empty() {
+        return None;
+    }
+    let digits = suffix.strip_prefix('-').unwrap_or(suffix);
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        Some(suffix.to_string())
+    } else {
+        None
+    }
+}
+
+fn signal_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    for program in ["/system/bin/kill", "/bin/kill", "kill"] {
+        let ok = Command::new(program)
+            .args(["-9", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            break;
+        }
+    }
+}
+
+/// Spawn the persistent guest shell: proot execs
+/// `/bin/sh -c 'exec 2>&1; exec /bin/sh'` directly (no host shell),
+/// stdin/stdout piped, guest stderr merged into its stdout by the
+/// shell itself, same clean env/bindings/DNS repair as every other
+/// guest command. Off-device proof (x64 rootfs + host proot): one
+/// such session preserved `cd /tmp` (pwd -> /tmp), an exported
+/// variable, `echo $((2+3*4))` -> 14 and [exit=127] for an unknown
+/// command, all in the SAME shell process (see phase-6 report).
+fn spawn_terminal_session(paths: &Paths) -> Result<TerminalSession, String> {
+    let argv: Vec<String> = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "exec 2>&1; exec /bin/sh".to_string(),
+    ];
+    let mut cmd = guest_command(paths, &argv)?;
+    cmd.stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("تعذّر تشغيل جلسة الطرفية داخل التطبيق: {e}"))?;
+    TERMINAL_PID.store(child.id(), Ordering::SeqCst);
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "تعذّر فتح إدخال جلسة الطرفية.".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "تعذّر التقاط مخرجات جلسة الطرفية.".to_string())?;
+    // Bounded channel: a noisy command blocks the reader (which keeps
+    // draining the pipe) instead of growing memory without bound;
+    // the run loop discards past the capture cap but keeps receiving.
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut buf: Vec<u8> = Vec::new();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Ok(TerminalSession { child, stdin, rx })
+}
+
+/// Format one persistent-terminal run like the old one-shot output
+/// (command once, output, [exit=N]) plus stopped/ended notes. The
+/// sentinel's leading blank line is trimmed from the shown output.
+fn format_terminal_output(
+    command: &str,
+    output: &str,
+    code: &str,
+    timed_out: bool,
+    stopped: bool,
+    truncated: bool,
+) -> String {
+    let cleaned = output.trim_end_matches('\n').to_string();
+    let cap = CapturedOutput {
+        stdout: cleaned,
+        stderr: String::new(),
+        code: code.to_string(),
+        timed_out,
+        truncated,
+    };
+    let mut out = format_command_output(command, &cap);
+    if stopped {
+        out.push_str("
+[أُوقفت الطرفية أثناء التنفيذ]");
+    }
+    out
+}
+
+/// Phase 6 terminal run: send ONE line to the persistent guest shell
+/// and wait for its sentinel. Exactly one command runs at a time
+/// (the session lock). A nonzero exit (including 127) is normal
+/// shown output; `Err` is reserved for infrastructure failures
+/// (not provisioned, spawn/write failure). Timeout (180s), restart
+/// interruption, and guest EOF (`exit`) all end the session cleanly
+/// with the child killed/reaped and no orphans left behind.
+fn terminal_run_blocking(app: &AppHandle, raw_command: &str) -> Result<String, String> {
     let command = normalize_command(raw_command)?;
+    if command.contains('\n') || command.contains('\r') {
+        return Err("اكتب أمراً واحداً في السطر في كل مرة.".to_string());
+    }
     let paths = collect_paths(app)?;
     if !paths.is_installed() {
         return Err(
-            "بيئة لينكس ليست جاهزة بعد في هذا التطبيق. اضغط زر «إعداد لينكس وتشغيل فحص OpenCode» أولاً حتى يكتمل التجهيز، ثم أعد تشغيل أمرك."
+            "بيئة لينكس ليست جاهزة بعد في هذا التطبيق. افتح «الأدوات ← فحص البيئة» وأكمل الإعداد مرة واحدة، ثم أعد تشغيل أمرك."
+                .to_string(),
+        );
+    }
+    let mut guard = terminal_lock()
+        .lock()
+        .map_err(|_| "قفل جلسة الطرفية في حالة غير متوقعة.".to_string())?;
+
+    let alive = match guard.as_mut() {
+        Some(sess) => matches!(sess.child.try_wait(), Ok(None)),
+        None => false,
+    };
+    if !alive {
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill();
+            let _ = old.child.wait();
+        }
+        TERMINAL_PID.store(0, Ordering::SeqCst);
+        *guard = Some(spawn_terminal_session(&paths)?);
+    }
+    TERMINAL_STOP.store(false, Ordering::SeqCst);
+    let token = next_sentinel_token();
+    let sentinel_line = format!("printf '\n{token}:%s\n' \"$?\"");
+
+    let (code, captured, truncated, timed_out, stopped, ended, write_failed) = {
+        let sess = guard.as_mut().expect("session just ensured");
+        let mut captured = String::new();
+        let mut truncated = false;
+        let mut code: Option<String> = None;
+        let mut timed_out = false;
+        let mut stopped = false;
+        let mut ended = false;
+        let mut write_failed = false;
+        if writeln!(sess.stdin, "{command}").is_err()
+            || writeln!(sess.stdin, "{sentinel_line}").is_err()
+            || sess.stdin.flush().is_err()
+        {
+            write_failed = true;
+            let _ = sess.child.kill();
+            let _ = sess.child.wait();
+        } else {
+            let deadline = Instant::now() + COMMAND_TIMEOUT;
+            loop {
+                match sess.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(line) => {
+                        if let Some(parsed) = parse_sentinel(&line, &token) {
+                            code = Some(parsed);
+                            break;
+                        }
+                        if captured.len() < COMMAND_CAPTURE_MAX_BYTES {
+                            captured.push_str(&line);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if TERMINAL_STOP.load(Ordering::SeqCst) {
+                            stopped = true;
+                            let _ = sess.child.kill();
+                            let _ = sess.child.wait();
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            timed_out = true;
+                            let _ = sess.child.kill();
+                            let _ = sess.child.wait();
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        ended = true;
+                        // The guest shell exited (e.g. user typed
+                        // `exit`): reap its real exit code if it is
+                        // already available, briefly polling because
+                        // stdout closure can race the reap.
+                        for _ in 0..20 {
+                            match sess.child.try_wait() {
+                                Ok(Some(status)) => {
+                                    code = Some(
+                                        status.code().map(|c| c.to_string()).unwrap_or_else(|| {
+                                            "signal".to_string()
+                                        }),
+                                    );
+                                    break;
+                                }
+                                Ok(None) => {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if code.is_none() {
+                            let _ = sess.child.kill();
+                            let _ = sess.child.wait();
+                            code = Some("signal".to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        (code, captured, truncated, timed_out, stopped, ended, write_failed)
+    };
+
+    if write_failed || timed_out || stopped || ended {
+        *guard = None;
+        TERMINAL_PID.store(0, Ordering::SeqCst);
+        TERMINAL_STOP.store(false, Ordering::SeqCst);
+    }
+    if write_failed {
+        return Err(
+            "توقفت جلسة الطرفية قبل تنفيذ الأمر. اضغط «إعادة تشغيل الطرفية» ثم أعد الأمر."
+                .to_string(),
+        );
+    }
+    Ok(format_terminal_output(
+        &command,
+        &captured,
+        &code.unwrap_or_else(|| "signal".to_string()),
+        timed_out,
+        stopped,
+        truncated,
+    ))
+}
+
+#[tauri::command]
+async fn terminal_run(app: AppHandle, command: String) -> Result<String, String> {
+    let error_app = app.clone();
+    match tauri::async_runtime::spawn_blocking(move || terminal_run_blocking(&app, &command)).await
+    {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => {
+            remember_last_error(&error_app, &e);
+            Err(e)
+        }
+        Err(e) => {
+            let message = format!("تعطّل تنفيذ أمر الطرفية في الخلفية: {e}");
+            remember_last_error(&error_app, &message);
+            Err(message)
+        }
+    }
+}
+
+/// Restart the persistent terminal session from /root. Works while
+/// idle or while a command is running: the running command is
+/// interrupted (it returns its stopped output), then the session is
+/// torn down; the next command spawns a fresh shell in /root.
+fn terminal_restart_blocking() -> Result<String, String> {
+    TERMINAL_STOP.store(true, Ordering::SeqCst);
+    let pid = TERMINAL_PID.load(Ordering::SeqCst);
+    if pid != 0 {
+        signal_pid(pid);
+    }
+    let mut guard = terminal_lock()
+        .lock()
+        .map_err(|_| "قفل جلسة الطرفية في حالة غير متوقعة.".to_string())?;
+    if let Some(mut sess) = guard.take() {
+        let _ = sess.child.kill();
+        let _ = sess.child.wait();
+    }
+    TERMINAL_PID.store(0, Ordering::SeqCst);
+    TERMINAL_STOP.store(false, Ordering::SeqCst);
+    Ok(TERMINAL_RESTART_MESSAGE.to_string())
+}
+
+#[tauri::command]
+async fn terminal_restart(app: AppHandle) -> Result<String, String> {
+    let error_app = app.clone();
+    match tauri::async_runtime::spawn_blocking(terminal_restart_blocking).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => {
+            remember_last_error(&error_app, &e);
+            Err(e)
+        }
+        Err(e) => {
+            let message = format!("تعذّرت إعادة تشغيل الطرفية في الخلفية: {e}");
+            remember_last_error(&error_app, &message);
+            Err(message)
+        }
+    }
+}
+
+/// Providers → connection test: resolve opencode.ai from INSIDE the
+/// guest Linux (guest_command repairs /etc/resolv.conf first, as in
+/// the proven 4b DNS fix) via `getent hosts`. The real result —
+/// resolved address or the failure with its exit code — is returned
+/// as text for the settings screen; only infrastructure failures
+/// (environment not installed, spawn failure) are `Err`.
+fn connection_test_blocking(app: &AppHandle) -> Result<String, String> {
+    let paths = collect_paths(app)?;
+    if !paths.is_installed() {
+        return Err(
+            "بيئة لينكس ليست جاهزة بعد لاختبار الاتصال. أكمل الإعداد مرة واحدة من «الأدوات ← فحص البيئة» أولاً."
                 .to_string(),
         );
     }
     let argv: Vec<String> = vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
-        command.clone(),
+        "getent hosts opencode.ai".to_string(),
     ];
     let cmd = guest_command(&paths, &argv)?;
-    let cap = run_guest_capture_capped(cmd, None, COMMAND_TIMEOUT, COMMAND_CAPTURE_MAX_BYTES)?;
-    Ok(format_command_output(&command, &cap))
+    let cap = run_guest_capture_capped(cmd, None, CONNECTION_TIMEOUT, 64 * 1024)?;
+    let mut detail = cap.stdout.clone();
+    if !cap.stderr.trim().is_empty() {
+        if !detail.is_empty() && !detail.ends_with('\n') {
+            detail.push('\n');
+        }
+        detail.push_str(cap.stderr.trim());
+    }
+    let detail = detail.trim().to_string();
+    let detail = if detail.is_empty() {
+        "(لا مخرجات)".to_string()
+    } else {
+        detail.chars().take(500).collect()
+    };
+    if cap.timed_out {
+        return Ok(format!(
+            "اتصال Linux بـ opencode.ai: انتهت المهلة بعد {} ثانية
+{detail}
+[exit={}]",
+            CONNECTION_TIMEOUT.as_secs(),
+            cap.code
+        ));
+    }
+    if cap.code == "0" {
+        let first = detail.lines().next().unwrap_or("").to_string();
+        Ok(format!(
+            "اتصال Linux بـ opencode.ai: ناجح
+{first}
+[exit=0]"
+        ))
+    } else {
+        Ok(format!(
+            "اتصال Linux بـ opencode.ai: لم يصل الاسم إلى عنوان (رمز الخروج {})
+{detail}
+[exit={}]",
+            cap.code, cap.code
+        ))
+    }
 }
 
 #[tauri::command]
-async fn linux_command(app: AppHandle, command: String) -> Result<String, String> {
-    match tauri::async_runtime::spawn_blocking(move || linux_command_blocking(&app, &command)).await
-    {
-        Ok(result) => result,
-        Err(e) => Err(format!("تعطّل تنفيذ الأمر في الخلفية: {e}")),
+async fn connection_test(app: AppHandle) -> Result<String, String> {
+    let error_app = app.clone();
+    match tauri::async_runtime::spawn_blocking(move || connection_test_blocking(&app)).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => {
+            remember_last_error(&error_app, &e);
+            Err(e)
+        }
+        Err(e) => {
+            let message = format!("تعذّر اختبار الاتصال في الخلفية: {e}");
+            remember_last_error(&error_app, &message);
+            Err(message)
+        }
     }
 }
 
@@ -1379,6 +2062,73 @@ mod tests {
     }
 
     #[test]
+    fn terminal_sentinel_parse_requires_exact_token() {
+        let token = "__OPCODE_RUST_EXIT_4242_7__";
+        assert_eq!(
+            parse_sentinel(&format!("{token}:127\n"), &token).as_deref(),
+            Some("127")
+        );
+        assert_eq!(
+            parse_sentinel(&format!("{token}:0"), &token).as_deref(),
+            Some("0")
+        );
+        assert!(parse_sentinel("__OPCODE_RUST_EXIT_1_1__:0\n", &token).is_none());
+        assert!(parse_sentinel(&format!("{token}:junk\n"), &token).is_none());
+        assert!(parse_sentinel("just output\n", &token).is_none());
+    }
+
+    #[test]
+    fn terminal_format_shows_command_output_once_and_exit() {
+        let out = format_terminal_output("echo $((2+3*4))", "14\n\n", "0", false, false, false);
+        assert!(out.starts_with("$ echo $((2+3*4))\n14\n"), "{out}");
+        assert!(out.ends_with("[exit=0]"), "{out}");
+        assert_eq!(out.matches("[exit=0]").count(), 1);
+    }
+
+    #[test]
+    fn terminal_format_stopped_and_nonzero() {
+        let out = format_terminal_output("sleep 9999", "partial\n", "signal", true, false, false);
+        assert!(out.contains("partial"), "{out}");
+        assert!(out.contains("انتهت مهلة الأمر"), "{out}");
+        let stopped = format_terminal_output("sleep 9999", "", "signal", false, true, false);
+        assert!(stopped.contains("أُوقفت الطرفية أثناء التنفيذ"), "{stopped}");
+        let nz = format_terminal_output("nosuchcmd", "not found\n", "127", false, false, false);
+        assert!(nz.ends_with("[exit=127]"), "{nz}");
+    }
+
+    #[test]
+    fn settings_validation_accepts_only_known_values() {
+        assert!(valid_policy_mode("always"));
+        assert!(valid_policy_mode("sensitive"));
+        assert!(valid_policy_mode("direct"));
+        assert!(!valid_policy_mode(""));
+        assert!(!valid_policy_mode("root"));
+        assert!(valid_text_size("normal"));
+        assert!(valid_text_size("large"));
+        assert!(!valid_text_size("huge"));
+    }
+
+    #[test]
+    fn parse_chat_output_collects_thinking_and_retry_activities() {
+        let out = concat!(
+            "{\"type\":\"retry\",\"timestamp\":1000,\"error\":{\"message\":\"Can't reach opencode.ai\"}}\n",
+            "{\"type\":\"retry\",\"timestamp\":1100,\"error\":{\"message\":\"still unreachable\"}}\n",
+            "{\"type\":\"step_start\",\"timestamp\":1200,\"part\":{\"id\":\"prt_0\"}}\n",
+            "{\"type\":\"step_finish\",\"timestamp\":2700,\"part\":{\"tokens\":{\"reasoning\":42}}}\n",
+            "{\"type\":\"text\",\"timestamp\":2800,\"part\":{\"id\":\"prt_1\",\"text\":\"الجواب\"}}\n"
+        );
+        let parsed = parse_chat_output(out);
+        assert_eq!(parsed.text, "الجواب");
+        assert_eq!(parsed.activities.len(), 2, "{:#?}", parsed.activities);
+        assert_eq!(parsed.activities[0].kind, "retry");
+        assert_eq!(parsed.activities[0].detail, "still unreachable");
+        assert_eq!(parsed.activities[1].kind, "thinking");
+        assert_eq!(parsed.activities[1].label, "التفكير");
+        assert_eq!(parsed.activities[1].duration_ms, Some(1500));
+        assert!(parsed.activities[1].detail.contains("42"));
+    }
+
+    #[test]
     fn session_id_validation() {
         assert!(valid_session_id("ses_d680dd64dffeRNlzlSfwdBgwPn"));
         assert!(!valid_session_id("abc"));
@@ -1408,7 +2158,7 @@ mod tests {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![probe_status, setup_and_probe, chat_send, linux_command])
+        .invoke_handler(tauri::generate_handler![probe_status, setup_and_probe, chat_send, settings_snapshot, save_settings, reset_chat_session, open_app_permissions, connection_test, terminal_run, terminal_restart])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
