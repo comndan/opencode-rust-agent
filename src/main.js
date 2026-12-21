@@ -64,6 +64,7 @@ form.addEventListener("submit", async (event) => {
     statusBubble.textContent = reply.text;
   } catch (error) {
     statusBubble.classList.remove("running");
+    statusBubble.classList.remove("assistant");
     statusBubble.classList.add("error");
     statusBubble.textContent = "خطأ: " + String(error);
   } finally {
