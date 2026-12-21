@@ -1,5 +1,8 @@
-//! Phase 3a: run the REAL OpenCode binary on-device, from inside this
+//! Phase 3b: run the REAL OpenCode binary on-device, from inside this
 //! Tauri/Rust app, in an isolated proot-style Linux userspace.
+//! (The phase 3a fixed probe is unchanged; 3b only stabilizes signing,
+//! preserves the provisioned rootfs across app updates, and fixes the
+//! dark safe-area UI.)
 //!
 //! Bundled proot (in the APK as native libraries; see THIRD_PARTY.md and
 //! the Android workflow) runs a pinned Ubuntu Base rootfs extracted into
@@ -35,6 +38,20 @@ const OPENCODE_SHA256: &str =
     "b6310e052c3403902f637f4a56890afe4e7d570fe131f153b198006d711741a3";
 const OPENCODE_MEMBER: &str = "package/bin/opencode";
 
+/// Provisioning-complete marker content. Keyed ONLY to the content pins
+/// (Ubuntu Base version + OpenCode version above) — deliberately NOT to
+/// the app versionName/versionCode (or any other app build metadata), so
+/// a UI-only over-install (e.g. 0.3.0 -> 0.3.1) reuses the already
+/// downloaded, checksum-verified rootfs instead of re-downloading
+/// Ubuntu+OpenCode. Bump this only when the pinned contents change.
+fn provisioning_marker_content() -> String {
+    format!("ubuntu={UBUNTU_VERSION}\nopencode={OPENCODE_VERSION}\n")
+}
+
+fn marker_content_matches(content: &str) -> bool {
+    content.trim() == provisioning_marker_content().trim()
+}
+
 const PROGRESS_EVENT: &str = "setup://progress";
 // Bounded probe: a hung guest must not hang the app forever.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -65,7 +82,13 @@ impl Paths {
     fn is_installed(&self) -> bool {
         // symlink_metadata for bin/sh: it may be a guest-absolute symlink
         // that must not be resolved against the Android host filesystem.
+        // The marker must match the CURRENT content pins exactly: an
+        // older marker means older contents, so setup re-runs (and
+        // re-downloads) only for a content change, never for an app update.
         self.marker.is_file()
+            && fs::read_to_string(&self.marker)
+                .map(|c| marker_content_matches(&c))
+                .unwrap_or(false)
             && self.opencode_bin().is_file()
             && fs::symlink_metadata(self.rootfs.join("bin/sh")).is_ok()
     }
@@ -632,10 +655,7 @@ fn setup_and_probe_blocking(app: &AppHandle) -> Result<String, String> {
         extract_opencode_member(&paths.opencode_tgz, &paths.opencode_bin())?;
 
         let marker_tmp = paths.marker.with_extension("tmp");
-        fs::write(
-            &marker_tmp,
-            format!("ubuntu={UBUNTU_VERSION}\nopencode={OPENCODE_VERSION}\n"),
-        )
+        fs::write(&marker_tmp, provisioning_marker_content())
         .map_err(|e| format!("تعذّر حفظ علامة اكتمال الإعداد: {e}"))?;
         fs::rename(&marker_tmp, &paths.marker)
             .map_err(|e| format!("تعذّر حفظ علامة اكتمال الإعداد: {e}"))?;
@@ -653,6 +673,29 @@ fn setup_and_probe_blocking(app: &AppHandle) -> Result<String, String> {
             .to_string(),
     );
     run_probe(&paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_is_keyed_to_content_pins_only() {
+        // Exact current contents count as installed...
+        assert!(marker_content_matches(&provisioning_marker_content()));
+        // ...a trailing newline difference does not matter...
+        assert!(marker_content_matches(
+            &provisioning_marker_content().trim_end().to_string()
+        ));
+        // ...but any older/other content pin does not. The app's own
+        // version (0.3.x) intentionally plays no part in this value, so
+        // UI-only updates keep reusing the on-device rootfs.
+        assert!(!marker_content_matches("ubuntu=22.04\nopencode=2.4.3\n"));
+        assert!(!marker_content_matches("ubuntu=24.04.5\nopencode=2.4.2\n"));
+        assert!(!marker_content_matches(""));
+        assert!(provisioning_marker_content().contains(UBUNTU_VERSION));
+        assert!(provisioning_marker_content().contains(OPENCODE_VERSION));
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

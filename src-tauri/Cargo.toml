@@ -1,7 +1,7 @@
 [package]
 name = "opencode-rust-agent"
-version = "0.3.0"
-description = "OpenCode Rust agent - phase 3a: real OpenCode binary probe in a bundled proot Linux userspace (Android, Tauri/Rust)"
+version = "0.3.1"
+description = "OpenCode Rust agent - phase 3b: stable signing, dark safe-area UI, real OpenCode binary probe in a bundled proot Linux userspace (Android, Tauri/Rust)"
 authors = ["comndan"]
 edition = "2021"
 
