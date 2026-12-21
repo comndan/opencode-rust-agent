@@ -105,22 +105,49 @@ jobs:
           patchelf --remove-rpath "$DEST/libandroid-shmem.so" || true
           ls -lh "$DEST"
 
-      # Tauri's generated manifest sets extractNativeLibs="false", which
-      # keeps .so files inside the APK instead of unpacking them to the
-      # app's native library directory. Bundled proot must exist there as
-      # a real, executable file, so flip it to "true" (the same setting
-      # the working Lite app ships). The verify step below checks it.
-      - name: Enable extractNativeLibs in generated manifest
+      # Tauri's generated Android project packages native libraries with
+      # useLegacyPackaging=false (final manifest: extractNativeLibs=false),
+      # which keeps .so files inside the APK instead of unpacking them to
+      # the app's native library directory. Bundled proot must exist there
+      # as a real, executable file, so flip packaging to legacy/true (the
+      # same setting the working Lite app ships), in the generated Gradle
+      # file and in the manifest if it carries the attribute. The verify
+      # step below checks the final APK manifest and bundled libs.
+      - name: Enable extractNativeLibs in generated project
         run: |
           set -euo pipefail
           python3 - <<'PYEOF'
           from pathlib import Path
-          p = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
-          t = p.read_text()
-          old = 'android:extractNativeLibs="false"'
-          assert old in t, "extractNativeLibs=false not found in generated manifest"
-          p.write_text(t.replace(old, 'android:extractNativeLibs="true"'))
-          print("patched extractNativeLibs=true")
+          import re
+          base = Path("src-tauri/gen/android/app")
+          m = base / "src/main/AndroidManifest.xml"
+          mt = m.read_text()
+          if 'android:extractNativeLibs="false"' in mt:
+              m.write_text(mt.replace('android:extractNativeLibs="false"', 'android:extractNativeLibs="true"'))
+              print("manifest extractNativeLibs patched to true")
+          else:
+              print("generated manifest carries no extractNativeLibs attribute; gradle packaging decides")
+          patched = False
+          for name in ("build.gradle.kts", "build.gradle"):
+              g = base / name
+              if not g.exists():
+                  continue
+              gt = g.read_text()
+              gt2 = re.sub(r"useLegacyPackaging(\s*=\s*|\s+)false", r"useLegacyPackaging\1true", gt)
+              if gt2 != gt:
+                  g.write_text(gt2)
+                  print(f"useLegacyPackaging flipped to true in {name}")
+                  patched = True
+              elif "useLegacyPackaging" not in gt:
+                  if name.endswith(".kts"):
+                      gt += "\nandroid {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n}\n"
+                  else:
+                      gt += "\nandroid {\n    packaging {\n        jniLibs {\n            useLegacyPackaging true\n        }\n    }\n}\n"
+                  g.write_text(gt)
+                  print(f"packaging block appended to {name}")
+                  patched = True
+              break
+          assert patched, "no generated gradle file patched"
           PYEOF
 
       # Builds the frontend (beforeBuildCommand: bun run build), compiles the
