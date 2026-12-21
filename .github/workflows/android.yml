@@ -37,19 +37,22 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Set up Android NDK
-        id: setup-ndk
-        uses: nttld/setup-ndk@v1
+      # v4 with explicit packages: v3's default package list includes the
+      # long-removed `tools` SDK package and fails on current runners.
+      - name: Set up Android SDK + NDK
+        uses: android-actions/setup-android@v4
         with:
-          ndk-version: r26d
-          link-to-sdk: true
+          packages: |
+            platforms;android-35
+            platforms;android-36
+            build-tools;35.0.0
+            build-tools;36.0.0
+            ndk;27.0.12077973
+          accept-licenses: true
 
       # Tauri reads NDK_HOME at `android init`/`android build` time.
       - name: Export NDK_HOME
-        run: echo "NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+        run: echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Set up Rust (with Android target)
         uses: dtolnay/rust-toolchain@stable
