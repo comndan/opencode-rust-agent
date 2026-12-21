@@ -17,6 +17,18 @@ const setupLog = document.getElementById("setup-log");
 
 let chatRunning = false;
 
+// When a neighbouring panel grows/shrinks later (chat bubbles, command
+// output), the output blocks resize too; keep their tails ([exit=N] on
+// the last line) pinned into view instead of stranding scrollTop.
+const pinOutputToTail = (el) => {
+  if (!el.hidden && el.textContent) el.scrollTop = el.scrollHeight;
+};
+const outputResizer = new ResizeObserver((entries) => {
+  for (const entry of entries) pinOutputToTail(entry.target);
+});
+outputResizer.observe(probeLog);
+outputResizer.observe(commandLog);
+
 function addBubble(text, { mine = false, assistant = false, error = false, running = false } = {}) {
   const bubble = document.createElement("div");
   bubble.className =

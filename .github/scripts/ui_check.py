@@ -287,13 +287,14 @@ def static_checks(failures):
         ('id="command-input"' in html and 'id="command-run"' in html, "command field and run button in HTML"),
         (".command-panel" in css and ".command-status" in css, "command panel and status line are styled"),
         ("height: 100dvh" in css, "app column is exactly one viewport tall (phase 5b)"),
-        ("flex: 0 0 auto" in css and "flex: 1 0 48px" in css, "header/composer never shrink; messages is the only elastic region"),
+        ("flex: 0 0 auto" in css and "flex: 1 0 120px" in css, "header/composer never shrink; messages is the only elastic region"),
         ("min-height: 0" in css, "output regions may shrink internally instead of clipping controls"),
-        ("max-height: min(196px, 26dvh)" in css, "probe output cap scales with viewport height"),
-        ("max-height: min(132px, 18dvh)" in css, "command output cap scales with viewport height"),
+        ("max-height: min(168px, 22dvh)" in css, "probe output cap scales with viewport height"),
+        ("max-height: min(112px, 15dvh)" in css, "command output cap scales with viewport height"),
         ("مرحلة 5ب" in html, "header copy is the shortened phase-5b text"),
         ("probeLog.scrollTop = probeLog.scrollHeight" in js and "commandLog.scrollTop = commandLog.scrollHeight" in js,
          "filled output blocks scroll to their tail so [exit=N] is visible"),
+        ("ResizeObserver" in js, "output tails stay pinned when panels resize (phase 5b)"),
     ]
     for ok, label in checks:
         print(("PASS " if ok else "FAIL ") + "static: " + label)
@@ -389,7 +390,7 @@ def dynamic_checks(metrics, label, failures):
                          ("commandPanelRect", "command panel"), ("composerRect", "composer"),
                          ("probeLogRect", "probe output"), ("commandLogRect", "command output")):
         _inside_viewport(_key, _label)
-    check((_rect("messagesRect").get("height") or 0) >= 40,
+    check((_rect("messagesRect").get("height") or 0) >= 100,
           f"messages keeps a usable height in expanded state (height={_rect('messagesRect').get('height')})")
     _pp, _pr = _rect("probePanelRect"), _rect("probeLogRect")
     check(bool(_pp) and bool(_pr) and _pr.get("top", -999) >= _pp.get("top", 999999) - 1
