@@ -596,7 +596,7 @@ def main():
                 page.click("#send")
                 page.wait_for_function(
                     "() => { const b = document.querySelector('#messages .assistant-text');"
-                    " return b && !b.hidden && b.textContent.length > 0;"
+                    " return b && !b.hidden && b.textContent.length > 0"
                     " && document.querySelector('#messages .activity-timeline') !== null; }"
                 )
                 page.fill("#message-input", "__CHAT_ERROR__ probe")
