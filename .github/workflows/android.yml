@@ -259,7 +259,8 @@ jobs:
       - name: Verify APK identity and stable signing certificate
         run: |
           set -euo pipefail
-          APK="$(find src-tauri/gen/android/app/build/outputs/apk/release -name '*.apk' | sort | head -n 1)"
+          APK="$(find src-tauri/gen/android/app/build/outputs/apk -path '*release*' -name '*.apk' | sort | head -n 1)"
+          # Tauri/Gradle puts the release APK under outputs/apk/universal/release/
           test -n "$APK"
           echo "APK: $APK"
           ls -lh "$APK"
