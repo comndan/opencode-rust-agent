@@ -77,6 +77,7 @@ struct ParsedChat {
     text: String,
     session_id: Option<String>,
     error: Option<String>,
+    last_retry: Option<String>,
 }
 
 struct Paths {
@@ -487,6 +488,40 @@ fn extract_opencode_member(tgz: &Path, dest: &Path) -> Result<(), String> {
     ))
 }
 
+/// Working guest DNS configuration. The ubuntu-base tarball ships an
+/// EMPTY /etc/resolv.conf, so in-guest name resolution fails with
+/// EAI_AGAIN and OpenCode retries the provider connection forever
+/// without ever replying (proven off-device in slice 4b: empty file
+/// reproduces the phone's endless "Can't reach opencode.ai ...
+/// getaddrinfo EAI_AGAIN" retries; this content makes the same
+/// invocation reply). Public resolvers only; no proxy, no keys.
+const GUEST_RESOLV_CONF: &str = "nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n";
+
+/// Repair the guest /etc/resolv.conf host-side. Runs on every guest
+/// command, so a rootfs provisioned by an older build (empty file from
+/// the ubuntu-base tarball) is fixed in place on the first run of a
+/// build that carries this fix -- no re-download, no re-provisioning.
+/// A symlink is replaced by a regular file, never followed.
+fn ensure_guest_resolv_conf(rootfs: &Path) -> Result<(), String> {
+    let etc = rootfs.join("etc");
+    fs::create_dir_all(&etc)
+        .map_err(|e| format!("تعذّر إنشاء مجلد إعدادات الشبكة داخل بيئة لينكس: {e}"))?;
+    let target = etc.join("resolv.conf");
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_file() {
+            if let Ok(current) = fs::read_to_string(&target) {
+                if current == GUEST_RESOLV_CONF {
+                    return Ok(());
+                }
+            }
+        }
+        fs::remove_file(&target)
+            .map_err(|e| format!("تعذّر إصلاح إعدادات DNS داخل بيئة لينكس: {e}"))?;
+    }
+    fs::write(&target, GUEST_RESOLV_CONF)
+        .map_err(|e| format!("تعذّر إصلاح إعدادات DNS داخل بيئة لينكس: {e}"))
+}
+
 /// Build a proot command that execs `guest_argv` directly inside the guest
 /// (no guest shell unless the argv itself is one). The host environment is
 /// cleared; the guest sees only the fixed env below, exactly like the
@@ -506,6 +541,7 @@ fn guest_command(paths: &Paths, guest_argv: &[String]) -> Result<Command, String
         .map_err(|e| format!("تعذّر إنشاء مجلد tmp داخل بيئة لينكس: {e}"))?;
     fs::create_dir_all(paths.rootfs.join("root"))
         .map_err(|e| format!("تعذّر إنشاء مجلد العمل داخل بيئة لينكس: {e}"))?;
+    ensure_guest_resolv_conf(&paths.rootfs)?;
 
     let rootfs_arg = format!("--rootfs={}", paths.rootfs.display());
     let shm_bind = format!("--bind={}:/dev/shm", paths.rootfs.join("tmp").display());
@@ -716,6 +752,28 @@ fn stderr_tail(s: &str) -> String {
     }
 }
 
+/// FIRST meaningful lines of guest stderr, ANSI-free and
+/// length-capped, for the user-facing error bubble. A crash's first
+/// panic lines are diagnostic; the last line is often only a
+/// crash-report URL, which is why the phone's 0.4.0 bubble was opaque.
+fn stderr_head(s: &str) -> String {
+    let clean = strip_ansi(s);
+    let mut picked: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    for line in clean.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if picked.len() >= 8 || total + line.chars().count() > 800 {
+            break;
+        }
+        total += line.chars().count() + 1;
+        picked.push(line);
+    }
+    picked.join("\n")
+}
+
 fn extract_error_message(event: &serde_json::Value) -> String {
     let candidates = [
         event.pointer("/error/data/message"),
@@ -748,6 +806,7 @@ fn parse_chat_output(stdout: &str) -> ParsedChat {
         std::collections::HashMap::new();
     let mut session_id: Option<String> = None;
     let mut error: Option<String> = None;
+    let mut last_retry: Option<String> = None;
     for line in stdout.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -781,6 +840,16 @@ fn parse_chat_output(stdout: &str) -> ParsedChat {
                     error = Some(extract_error_message(&value));
                 }
             }
+            Some("retry") => {
+                // Provider-reachability retries, e.g. the DNS failure
+                // "Can't reach opencode.ai ... getaddrinfo EAI_AGAIN".
+                // Keep the latest one: on timeout it is the reason the
+                // send never produced a reply.
+                let msg = extract_error_message(&value);
+                if !msg.trim().is_empty() {
+                    last_retry = Some(msg);
+                }
+            }
             _ => {}
         }
     }
@@ -794,6 +863,7 @@ fn parse_chat_output(stdout: &str) -> ParsedChat {
         text,
         session_id,
         error,
+        last_retry,
     }
 }
 
@@ -865,11 +935,30 @@ fn chat_send_blocking(app: &AppHandle, raw_text: &str) -> Result<ChatReply, Stri
 
     let reply = strip_ansi(&parsed.text);
     let reply = reply.trim().to_string();
+    // Diagnosable failure detail, in priority order: an explicit
+    // error event; on timeout the latest provider-retry reason (the
+    // DNS/network cause); otherwise the FIRST stderr lines (a crash's
+    // first panic lines), never only an opaque tail URL.
+    let head = stderr_head(&cap.stderr);
     let detail = parsed
         .error
         .clone()
         .filter(|e| !e.trim().is_empty())
-        .unwrap_or_else(|| stderr_tail(&cap.stderr));
+        .or_else(|| {
+            if cap.timed_out {
+                parsed.last_retry.clone().filter(|e| !e.trim().is_empty())
+            } else {
+                None
+            }
+        })
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| {
+            if head.trim().is_empty() {
+                stderr_tail(&cap.stderr)
+            } else {
+                head
+            }
+        });
     let detail = if detail.trim().is_empty() {
         "(لا توجد تفاصيل إضافية من OpenCode)".to_string()
     } else {
@@ -1013,6 +1102,69 @@ mod tests {
         let out = "{\"type\":\"error\",\"sessionID\":\"ses_d680dd64dffeRNlzlSfwdBgwPn\",\"error\":{\"data\":{\"message\":\"boom\"}}}\n";
         let parsed = parse_chat_output(out);
         assert_eq!(parsed.error.as_deref(), Some("boom"));
+        assert!(parsed.text.is_empty());
+    }
+
+    #[test]
+    fn resolv_conf_repairs_empty_file_and_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "oc-rust-resolv-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        let target = dir.join("etc").join("resolv.conf");
+
+        // ubuntu-base ships this exact defect: a 0-byte regular file.
+        fs::write(&target, "").unwrap();
+        ensure_guest_resolv_conf(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), GUEST_RESOLV_CONF);
+
+        // Idempotent: a correct file is left untouched.
+        ensure_guest_resolv_conf(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), GUEST_RESOLV_CONF);
+
+        // A symlink (e.g. to a stub-resolver-file) is replaced by a
+        // regular file, never followed.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink("/nonexistent-stub", &target).unwrap();
+            ensure_guest_resolv_conf(&dir).unwrap();
+            let meta = fs::symlink_metadata(&target).unwrap();
+            assert!(meta.file_type().is_file());
+            assert!(!meta.file_type().is_symlink());
+            assert_eq!(fs::read_to_string(&target).unwrap(), GUEST_RESOLV_CONF);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(GUEST_RESOLV_CONF.contains("nameserver 1.1.1.1"));
+        assert!(GUEST_RESOLV_CONF.contains("nameserver 8.8.8.8"));
+        assert!(GUEST_RESOLV_CONF.contains("nameserver 9.9.9.9"));
+    }
+
+    #[test]
+    fn stderr_head_returns_first_meaningful_lines() {
+        let err = "\n\n panic: thread 'main' exploded at src/main.rs:42 \nsecond line\nthird\nfourth\nfifth\nsixth\nseventh\neighth\nninth (must be cut)\nhttps://bun.report/1.4.4/xyz\n";
+        let head = stderr_head(err);
+        assert!(head.starts_with("panic:"));
+        assert!(head.contains("second line"));
+        assert!(!head.contains("ninth"));
+        assert!(!head.contains("bun.report"));
+        assert_eq!(head.lines().count(), 8);
+    }
+
+    #[test]
+    fn parse_chat_output_captures_last_retry_message() {
+        let out = concat!(
+            "{\"type\":\"retry\",\"error\":{\"type\":\"provider.transport\",\"message\":\"Can't reach opencode.ai (getaddrinfo EAI_AGAIN opencode.ai)\"}}\n",
+            "{\"type\":\"retry\",\"attempt\":3,\"error\":{\"message\":\"attempt 3 still unreachable\"}}\n"
+        );
+        let parsed = parse_chat_output(out);
+        assert_eq!(
+            parsed.last_retry.as_deref(),
+            Some("attempt 3 still unreachable")
+        );
+        assert!(parsed.error.is_none());
         assert!(parsed.text.is_empty());
     }
 

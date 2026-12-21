@@ -1,6 +1,6 @@
 [package]
 name = "opencode-rust-agent"
-version = "0.4.0"
+version = "0.4.1"
 description = "OpenCode Rust agent - phase 4: real OpenCode chat in a bundled proot Linux userspace, stable signing, dark safe-area UI (Android, Tauri/Rust)"
 authors = ["comndan"]
 edition = "2021"

@@ -120,7 +120,7 @@ INIT_SCRIPT = r"""
       if (cmd === "chat_send") {
         await new Promise((r) => setTimeout(r, 250));
         if (String(args.text || "").includes("__CHAT_ERROR__")) {
-          throw new Error("تعذّر الحصول على رد من OpenCode (رمز الخروج 1).\nsample stderr line");
+          throw new Error("تعذّر الحصول على رد من OpenCode (رمز الخروج 1).\nFIRST-STDERR-LINE panic sample");
         }
         return { text: REPLY };
       }
@@ -177,6 +177,7 @@ METRICS_JS = r"""
     outputBubbleCount: document.querySelectorAll('#messages .bubble.output, #messages .command-output').length,
     assistantCount: document.querySelectorAll('#messages .bubble.assistant').length,
     errorCount: document.querySelectorAll('#messages .bubble.error').length,
+    errorText: (document.querySelector('#messages .bubble.error') || {}).textContent || "",
     assistantText: (document.querySelector('#messages .bubble.assistant') || {}).textContent || "",
     sendDisabled: document.getElementById('send').disabled,
     versionOccurrences: bodyText.split('opencode v2.4.3').length - 1,
@@ -263,6 +264,8 @@ def dynamic_checks(metrics, label, failures):
     check(metrics["assistantCount"] == 1, "exactly one assistant reply bubble")
     check(metrics["errorCount"] == 1, "exactly one error bubble from the mocked chat failure")
     check(metrics["assistantText"] == SAMPLE_REPLY, "assistant bubble shows the mocked reply exactly once")
+    check("رمز الخروج 1" in metrics.get("errorText", ""), "error bubble shows the exit code prominently")
+    check("FIRST-STDERR-LINE" in metrics.get("errorText", ""), "error bubble shows the first stderr line")
     check(metrics["sendDisabled"] is True, "send stays disabled while the composer is empty")
     check(metrics["versionOccurrences"] == 1, "sample version string appears exactly once")
     check(metrics["exitOccurrences"] == 1, "[exit=0] appears exactly once")
