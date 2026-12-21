@@ -509,8 +509,10 @@ def dynamic_checks(cap, label, failures):
     check(settings.get("appVersion") == "0.6.1", "settings app version is 0.6.1")
     check("حزمة" in (settings.get("packageCount") or ""), "settings shows the installed-package count")
     check("جاهز" in (settings.get("agentStatus") or ""), "agents section shows the ready state")
-    check(all(h >= 44 for h in (settings.get("choiceHeights") or [0])), "settings choice rows are at least 44dp tall")
-    check(all(h >= 48 for h in (settings.get("smallBtnHeights") or [0])), "settings buttons are at least 48dp tall")
+    nav_choices = [h for entry in nav for h in (entry.get("choiceHeights") or [])]
+    nav_small_btns = [h for entry in nav for h in (entry.get("smallBtnHeights") or [])]
+    check(bool(nav_choices) and all(h >= 44 for h in nav_choices), "settings choice rows are at least 44dp tall inside their own pages")
+    check(bool(nav_small_btns) and all(h >= 48 for h in nav_small_btns), "settings buttons are at least 48dp tall inside their own pages")
     check((settings.get("scrollerScrollWidth") or 999999) <= (settings.get("scrollerClientWidth") or 0) + 1,
           "settings scroller has no horizontal overflow")
 
@@ -655,7 +657,7 @@ def main():
                     page.click('[data-settings-open="' + key + '"]')
                     page.wait_for_selector("#" + sid, state="visible")
                     page.wait_for_function("() => { const r = document.getElementById('settings-root'); const vis = Array.from(document.querySelectorAll('.settings-page')).filter((el) => !el.hidden && el.offsetParent !== null).map((el) => el.id); return r.hidden && vis.length === 1 && vis[0] === '" + sid + "'; }")
-                    nav_cap = page.evaluate("""(key) => { const scroller = document.getElementById('settings-scroll'); const root = document.getElementById('settings-root'); const page = document.querySelector('.settings-page:not([hidden])'); const back = page ? page.querySelector('[data-settings-back]') : null; return { opened: key, rootVisible: !!root && !root.hidden && root.offsetParent !== null, visiblePageIds: Array.from(document.querySelectorAll('.settings-page')).filter((el) => !el.hidden && el.offsetParent !== null).map((el) => el.id), backHeight: back ? back.getBoundingClientRect().height : 0, titleText: document.getElementById('screen-title').textContent, scrollerScrollWidth: scroller.scrollWidth, scrollerClientWidth: scroller.clientWidth }; }""", key)
+                    nav_cap = page.evaluate("""(key) => { const scroller = document.getElementById('settings-scroll'); const root = document.getElementById('settings-root'); const page = document.querySelector('.settings-page:not([hidden])'); const back = page ? page.querySelector('[data-settings-back]') : null; return { opened: key, rootVisible: !!root && !root.hidden && root.offsetParent !== null, visiblePageIds: Array.from(document.querySelectorAll('.settings-page')).filter((el) => !el.hidden && el.offsetParent !== null).map((el) => el.id), backHeight: back ? back.getBoundingClientRect().height : 0, choiceHeights: page ? Array.from(page.querySelectorAll('.choice')).filter((el) => el.offsetParent !== null).map((el) => el.getBoundingClientRect().height) : [], smallBtnHeights: page ? Array.from(page.querySelectorAll('.small-btn')).filter((el) => el.offsetParent !== null).map((el) => el.getBoundingClientRect().height) : [], titleText: document.getElementById('screen-title').textContent, scrollerScrollWidth: scroller.scrollWidth, scrollerClientWidth: scroller.clientWidth }; }""", key)
                     settings_nav.append(nav_cap)
                     page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-settings-{key}.png"))
                     if key == "agents":
