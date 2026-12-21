@@ -150,6 +150,12 @@ body {
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   min-width: 0;
+  /* Phase 5: the command panel below adds fixed height, so both panels
+     may shrink and scroll internally instead of pushing the whole page
+     (header included) into document scroll at short viewports. */
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .probe-panel p {
@@ -249,6 +255,9 @@ body {
   border-top: 1px solid var(--border);
   background: var(--surface);
   min-width: 0;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .command-panel p {
