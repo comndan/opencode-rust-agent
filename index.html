@@ -2,8 +2,12 @@
 <html lang="ar" dir="rtl">
   <head>
     <meta charset="UTF-8" />
+    <!-- Dark from the very first frame: this inline style paints before
+         the bundled stylesheet loads, so there is no white flash. -->
+    <style>html,body{background:#0c1118;color-scheme:dark}</style>
     <link rel="stylesheet" href="/src/styles.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0c1118" />
     <title>OpenCode Rust</title>
     <script type="module" src="/src/main.js" defer></script>
   </head>
@@ -11,16 +15,17 @@
     <main class="app">
       <header class="header">
         <h1>OpenCode Rust</h1>
-        <p>مرحلة 3a — تشغيل OpenCode الحقيقي داخل بيئة لينكس معزولة بالتطبيق، بلا روت. الفحص يعرض مخرجات حقيقية من الثنائي نفسه.</p>
+        <p>مرحلة 3b — تشغيل OpenCode الحقيقي داخل بيئة لينكس معزولة بالتطبيق، بلا روت. الفحص يعرض مخرجات حقيقية من الثنائي نفسه.</p>
       </header>
       <section class="probe-panel">
         <p id="probe-status">جارٍ التحقق من حالة البيئة...</p>
         <button id="probe-btn" type="button">إعداد لينكس وتشغيل فحص OpenCode</button>
-        <pre id="probe-log" dir="ltr" hidden></pre>
+        <div id="setup-log" class="setup-log" dir="rtl" hidden></div>
+        <pre id="probe-log" class="command-output" dir="ltr" hidden></pre>
       </section>
       <section id="messages" class="messages" aria-live="polite"></section>
       <form id="composer" class="composer">
-        <input id="message-input" type="text" placeholder="اكتب رسالة محلية..." autocomplete="off" />
+        <input id="message-input" type="text" dir="auto" placeholder="اكتب رسالة محلية..." autocomplete="off" />
         <button id="send" type="submit">إرسال</button>
       </form>
     </main>
