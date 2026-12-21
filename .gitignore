@@ -22,3 +22,9 @@ src-tauri/target/
 # Secrets — never commit
 .env
 .env.*
+
+# Signing secrets — never commit (CI restores them from Actions secrets)
+keystore.properties
+*.keystore
+*.jks
+!android-signing-cert.sha256

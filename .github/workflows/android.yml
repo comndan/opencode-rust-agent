@@ -1,13 +1,18 @@
-# Builds the Android app (arm64-v8a, debug APK) on a GitHub-hosted Linux
+# Builds the Android app (arm64-v8a, stable-signed release APK) on a GitHub-hosted Linux
 # runner. Run it from the Actions tab (workflow_dispatch) to download the
 # APK as an artifact.
 #
-# The APK is DEBUG-signed (Android's auto debug keystore), so it installs by
-# sideloading on any phone with "install from unknown sources" enabled — no
-# keystore or repo secrets required. It is for testing only, not for the Play
-# Store. arm64-v8a only: it runs on modern physical devices, not x86_64
-# emulators. The Tauri Android project (src-tauri/gen/android) is generated
-# here on every run and is not committed.
+# Phase 3b: the APK is signed with ONE stable project keystore that exists
+# ONLY as GitHub Actions secrets (ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD /
+# ANDROID_KEY_BASE64 — see SIGNING.md), so updates install over the previous
+# build and keep app-private data (the downloaded Linux/OpenCode rootfs).
+# CI fails if a secret is missing or if the APK certificate digest differs
+# from android-signing-cert.sha256. No keystore/password is ever committed.
+# arm64-v8a only: it runs on modern physical devices, not x86_64 emulators.
+# The Tauri Android project (src-tauri/gen/android) is generated here on
+# every run and is not committed. A second job renders the built frontend
+# in desktop Chromium at 390dp/360dp phone viewports and asserts the dark
+# safe-area layout (see .github/scripts/ui_check.py).
 name: Android build
 
 on:
@@ -22,6 +27,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -66,6 +72,35 @@ jobs:
       # non-interactive; --ci is belt-and-suspenders.
       - name: Initialize Tauri Android project
         run: bun tauri android init --ci
+
+      # Phase 3b: restore the stable signing keystore from Actions secrets
+      # only (never committed, never printed). Fails closed if a secret is
+      # missing, so an ephemeral key can never silently replace the stable
+      # identity and break over-install updates.
+      - name: Set up stable Android signing (secrets only)
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing+=(ANDROID_KEY_ALIAS)
+          [ -n "${ANDROID_KEY_PASSWORD:-}" ] || missing+=(ANDROID_KEY_PASSWORD)
+          [ -n "${ANDROID_KEY_BASE64:-}" ] || missing+=(ANDROID_KEY_BASE64)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required Actions secret(s): ${missing[*]}. Refusing to build with an ephemeral key (see SIGNING.md)."
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/opencode-rust.keystore"
+          chmod 600 "$RUNNER_TEMP/opencode-rust.keystore"
+          {
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "password=$ANDROID_KEY_PASSWORD"
+            echo "storeFile=$RUNNER_TEMP/opencode-rust.keystore"
+          } > src-tauri/gen/android/keystore.properties
+          chmod 600 src-tauri/gen/android/keystore.properties
+          echo "Stable signing key restored from secrets (ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD, ANDROID_KEY_BASE64)."
 
       # Phase 3a: stage the bundled proot toolchain into the generated
       # Android project's jniLibs, so the APK ships it as native libraries
@@ -150,31 +185,159 @@ jobs:
           assert patched, "no generated gradle file patched"
           PYEOF
 
-      # Builds the frontend (beforeBuildCommand: bun run build), compiles the
-      # Rust app for aarch64, and assembles a debug-signed APK. Bun passes the
-      # --target argument correctly (npm does not — tauri-apps/tauri#11890).
-      # --debug is required: a --release build with no signing config produces
-      # an uninstallable -release-unsigned.apk (tauri-apps/tauri#11453).
-      - name: Build Android APK (arm64 debug)
-        run: bun tauri android build --apk --target aarch64 --debug
-
-      - name: Verify APK identity (package, label, native code)
+      # Phase 3b: point the generated Gradle release build at the restored
+      # stable key (Tauri's documented Android signing flow:
+      # keystore.properties + a "release" signingConfig). This signing-only
+      # slice keeps the phone-proven 3a runtime packaging otherwise intact:
+      # code optimization stays OFF for release (an R8 rewrite is a separate,
+      # phone-verified change) and the arm64 native libs keep their symbols
+      # exactly like the debug block above them in the template.
+      - name: Configure release signing in generated Gradle project
         run: |
           set -euo pipefail
-          APK="$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | sort | head -n 1)"
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          import re
+          gradle = Path("src-tauri/gen/android/app/build.gradle.kts")
+          assert gradle.is_file(), "generated build.gradle.kts missing (run android init first)"
+          text = gradle.read_text()
+          if "import java.io.FileInputStream" not in text:
+              text = "import java.io.FileInputStream\n" + text
+          if "signingConfigs" not in text:
+              block = (
+                  "    signingConfigs {\n"
+                  "        create(\"release\") {\n"
+                  "            val keystorePropertiesFile = rootProject.file(\"keystore.properties\")\n"
+                  "            val keystoreProperties = Properties()\n"
+                  "            if (keystorePropertiesFile.exists()) {\n"
+                  "                keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n"
+                  "            }\n"
+                  "            keyAlias = keystoreProperties[\"keyAlias\"] as String\n"
+                  "            keyPassword = keystoreProperties[\"password\"] as String\n"
+                  "            storeFile = file(keystoreProperties[\"storeFile\"] as String)\n"
+                  "            storePassword = keystoreProperties[\"password\"] as String\n"
+                  "        }\n"
+                  "    }\n"
+              )
+              idx = text.find("    buildTypes {")
+              assert idx >= 0, "buildTypes block not found in generated build.gradle.kts"
+              text = text[:idx] + block + text[idx:]
+              print("release signingConfigs inserted")
+          bt = text.find("buildTypes {")
+          assert bt >= 0, "buildTypes block vanished while patching"
+          m = re.search(r'(?:getByName\("release"\)|release)\s*\{', text[bt:])
+          assert m, "release build type block not found in generated build.gradle.kts"
+          brace = bt + m.end() - 1
+          if 'signingConfig = signingConfigs.getByName("release")' not in text:
+              insertion = (
+                  "\n            signingConfig = signingConfigs.getByName(\"release\")"
+                  "\n            packaging {"
+                  "\n                jniLibs.keepDebugSymbols.add(\"*/arm64-v8a/*.so\")"
+                  "\n            }"
+              )
+              text = text[:brace + 1] + insertion + text[brace + 1:]
+              print("release signingConfig assigned; arm64 symbols kept")
+          rel = text.find("enable = true", brace)
+          if rel >= 0:
+              text = text[:rel] + "enable = false" + text[rel + len("enable = true"):]
+              print("release optimization disabled for this signing-only slice (matches proven 3a packaging)")
+          assert "signingConfigs {" in text
+          assert text.count('signingConfig = signingConfigs.getByName("release")') == 1
+          gradle.write_text(text)
+          PYEOF
+
+      # Builds the frontend (beforeBuildCommand: bun run build), compiles the
+      # Rust app for aarch64, and assembles a RELEASE APK signed with the
+      # stable key configured above. Bun passes the --target argument
+      # correctly (npm does not — tauri-apps/tauri#11890). No --debug: the
+      # release signingConfig is what signs this APK (a release build with
+      # no signing config would be uninstallable -release-unsigned.apk,
+      # tauri-apps/tauri#11453).
+      - name: Build Android APK (arm64 release, stable-signed)
+        run: bun tauri android build --apk --target aarch64
+
+      - name: Verify APK identity and stable signing certificate
+        run: |
+          set -euo pipefail
+          APK="$(find src-tauri/gen/android/app/build/outputs/apk/release -name '*.apk' | sort | head -n 1)"
+          test -n "$APK"
           echo "APK: $APK"
           ls -lh "$APK"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           AAPT="$(find "$SDK_ROOT/build-tools" -name aapt2 -type f | sort -V | tail -n 1)"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
           echo "aapt2: $AAPT"
-          "$AAPT" dump badging "$APK" | grep -E "^(package:|application-label:|launchable-activity:|native-code:|sdkVersion:|targetSdkVersion:)"
+          echo "apksigner: $APKSIGNER"
+          BADGING="$("$AAPT" dump badging "$APK")"
+          printf '%s\n' "$BADGING" | grep -E "^(package:|application-label:|launchable-activity:|native-code:|sdkVersion:|targetSdkVersion:)"
+          printf '%s\n' "$BADGING" | grep -q "package: name='com.comndan.opcoderust' versionCode='3001' versionName='0.3.1'"
+          printf '%s\n' "$BADGING" | grep -q "application-label:'OpenCode Rust'"
+          printf '%s\n' "$BADGING" | grep -qx "native-code: 'arm64-v8a'"
+          printf '%s\n' "$BADGING" | grep -q "targetSdkVersion:'37'"
+          "$AAPT" dump permissions "$APK" | grep -q "android.permission.INTERNET"
+          echo "identity assertions passed (package/versionCode/versionName/label/arm64-only/targetSdk/INTERNET)"
           "$AAPT" dump xmltree "$APK" --file AndroidManifest.xml | grep -i extractNativeLibs
+          unzip -tq "$APK" > /dev/null && echo "APK zip integrity OK"
           echo "Bundled proot toolchain in APK:"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/lib(proot|talloc|android-shmem)'
+          CERTS="$(mktemp)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" > "$CERTS"
+          cat "$CERTS"
+          CERT_SHA256="$(grep -E 'SHA-256 digest:' "$CERTS" | head -n 1 | awk '{print $NF}' | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+          EXPECTED_SHA256="$(grep -vE '^[[:space:]]*(#|$)' android-signing-cert.sha256 | head -n 1 | tr -d '[:space:]' | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+          test -n "$CERT_SHA256" && test -n "$EXPECTED_SHA256"
+          if [ "$CERT_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Signing certificate changed! APK=$CERT_SHA256 expected=$EXPECTED_SHA256 (see SIGNING.md)"
+            exit 1
+          fi
+          echo "Stable signing certificate verified: $CERT_SHA256"
 
       - name: Upload APK (artifact)
         uses: actions/upload-artifact@v4
         with:
-          name: opencode-rust-agent-android-arm64-debug
+          name: opencode-rust-agent-android-arm64-release
           if-no-files-found: error
-          path: src-tauri/gen/android/app/build/outputs/apk/**/debug/*.apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/release/*.apk
+
+  ui-check:
+    name: UI layout check (desktop Chromium, 390dp/360dp)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install frontend dependencies
+        run: bun install
+
+      - name: Build frontend (dist)
+        run: bun run build
+
+      - name: Install Playwright + Chromium
+        run: |
+          python3 -m pip install --quiet "playwright>=1.49,<2"
+          python3 -m playwright install --with-deps chromium
+
+      # Renders the real built frontend (dist/) in headless Chromium at
+      # Redmi-12-like (390dp) and narrow (360dp) viewports, drives the
+      # probe button through a mocked Tauri IPC that returns sample probe
+      # output, and asserts the dark theme, safe-area CSS, LTR single
+      # output region, RTL Arabic lines and no horizontal overflow.
+      # This does NOT run the arm64 APK, proot or OpenCode.
+      - name: Run mobile UI checks
+        env:
+          UI_SCREENSHOT_DIR: ui-screenshots
+        run: python3 .github/scripts/ui_check.py
+
+      - name: Upload UI screenshots (artifact)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: ui-screenshots/*.png
+          if-no-files-found: warn
