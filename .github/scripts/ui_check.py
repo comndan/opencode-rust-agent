@@ -18,6 +18,10 @@ then asserts the phase-3b layout contract:
     LTR region with [exit=N], error case shows exit code + first stderr
     line in its RTL status line, empty command disabled, and commands
     never create chat bubbles
+  * phase-5b layout contract: the app column is one viewport tall and
+    never document-scrolls; header/probe/command/composer stack in flow
+    with no overlap, the probe button is fully visible below the header,
+    and only output regions shrink/scroll internally
 
 Honest limits: this is a desktop-Chromium render of the frontend only.
 It does NOT run the arm64 APK, an Android emulator, proot, or OpenCode,
@@ -162,8 +166,29 @@ METRICS_JS = r"""
   const setup = document.getElementById('setup-log');
   const bodyText = document.body.innerText;
   const h1 = document.querySelector('.header h1').getBoundingClientRect();
+  const rect = (sel) => {
+    const r = document.querySelector(sel).getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+  };
   return {
     innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    docScrollHeight: document.documentElement.scrollHeight,
+    appRect: rect('.app'),
+    headerRect: rect('.header'),
+    probeBtnRect: rect('#probe-btn'),
+    probePanelRect: rect('.probe-panel'),
+    messagesRect: rect('#messages'),
+    commandPanelRect: rect('.command-panel'),
+    composerRect: rect('#composer'),
+    probeLogRect: rect('#probe-log'),
+    commandLogRect: rect('#command-log'),
+    probeScrollTop: probe.scrollTop,
+    probeScrollHeight: probe.scrollHeight,
+    probeClientHeight: probe.clientHeight,
+    commandScrollTop: commandLog.scrollTop,
+    commandScrollHeight: commandLog.scrollHeight,
+    commandClientHeight: commandLog.clientHeight,
     docScrollWidth: document.documentElement.scrollWidth,
     bodyScrollWidth: document.body.scrollWidth,
     htmlColorScheme: getComputedStyle(document.documentElement).colorScheme,
@@ -261,6 +286,14 @@ def static_checks(failures):
         ('id="command-log" class="command-output" dir="ltr"' in html, "single LTR command-output region in HTML"),
         ('id="command-input"' in html and 'id="command-run"' in html, "command field and run button in HTML"),
         (".command-panel" in css and ".command-status" in css, "command panel and status line are styled"),
+        ("height: 100dvh" in css, "app column is exactly one viewport tall (phase 5b)"),
+        ("flex: 0 0 auto" in css and "flex: 1 0 48px" in css, "header/composer never shrink; messages is the only elastic region"),
+        ("min-height: 0" in css, "output regions may shrink internally instead of clipping controls"),
+        ("max-height: min(196px, 26dvh)" in css, "probe output cap scales with viewport height"),
+        ("max-height: min(132px, 18dvh)" in css, "command output cap scales with viewport height"),
+        ("مرحلة 5ب" in html, "header copy is the shortened phase-5b text"),
+        ("probeLog.scrollTop = probeLog.scrollHeight" in js and "commandLog.scrollTop = commandLog.scrollHeight" in js,
+         "filled output blocks scroll to their tail so [exit=N] is visible"),
     ]
     for ok, label in checks:
         print(("PASS " if ok else "FAIL ") + "static: " + label)
@@ -328,6 +361,48 @@ def dynamic_checks(metrics, label, failures):
     check(metrics["inputHeight"] >= 44, "composer input is at least 44dp tall")
     check(0 <= metrics["headerRectTop"] < 1, "header starts at the very top (safe-area paint area)")
     check(metrics["h1ScrollWidth"] <= max(metrics["innerWidth"], metrics["h1Width"] + 32), "title does not overflow horizontally")
+    # Phase 5b structural layout: fully-expanded mock state (probe output +
+    # 4 chat bubbles + command output all visible) must still stack every
+    # section inside the viewport with no overlap and no clipping.
+    vh = metrics.get("innerHeight") or 0
+    check(metrics.get("docScrollHeight", 999999) <= vh + 1,
+          f"document does not scroll vertically (scrollHeight={metrics.get('docScrollHeight')} <= vh {vh})")
+    def _rect(key):
+        return metrics.get(key) or {}
+    def _inside_viewport(key, label):
+        r = _rect(key)
+        ok = (bool(r) and r.get("left", -999) >= -1 and r.get("top", -999) >= -1
+              and r.get("right", 999999) <= metrics["innerWidth"] + 1
+              and r.get("bottom", 999999) <= vh + 1)
+        check(ok, f"{label} fully inside viewport (top={r.get('top')}, bottom={r.get('bottom')}, vh={vh})")
+    def _stacked(upper_key, lower_key, label):
+        u, l = _rect(upper_key), _rect(lower_key)
+        check(bool(u) and bool(l) and u.get("bottom", 999999) <= l.get("top", -999) + 1,
+              f"{label} stacked without overlap (bottom={u.get('bottom')} <= top={l.get('top')})")
+    _stacked("headerRect", "probePanelRect", "header -> probe panel")
+    _stacked("headerRect", "probeBtnRect", "header -> probe button (not clipped under header)")
+    _stacked("probePanelRect", "messagesRect", "probe panel -> messages")
+    _stacked("messagesRect", "commandPanelRect", "messages -> command panel")
+    _stacked("commandPanelRect", "composerRect", "command panel -> composer")
+    for _key, _label in (("headerRect", "header"), ("probeBtnRect", "probe button"),
+                         ("probePanelRect", "probe panel"), ("messagesRect", "messages"),
+                         ("commandPanelRect", "command panel"), ("composerRect", "composer"),
+                         ("probeLogRect", "probe output"), ("commandLogRect", "command output")):
+        _inside_viewport(_key, _label)
+    check((_rect("messagesRect").get("height") or 0) >= 40,
+          f"messages keeps a usable height in expanded state (height={_rect('messagesRect').get('height')})")
+    _pp, _pr = _rect("probePanelRect"), _rect("probeLogRect")
+    check(bool(_pp) and bool(_pr) and _pr.get("top", -999) >= _pp.get("top", 999999) - 1
+          and _pr.get("bottom", 999999) <= _pp.get("bottom", -999) + 1,
+          "probe output stays inside its panel")
+    _cp, _cr = _rect("commandPanelRect"), _rect("commandLogRect")
+    check(bool(_cp) and bool(_cr) and _cr.get("top", -999) >= _cp.get("top", 999999) - 1
+          and _cr.get("bottom", 999999) <= _cp.get("bottom", -999) + 1,
+          "command output stays inside its panel")
+    check(metrics.get("probeScrollTop", 0) >= max(0, (metrics.get("probeScrollHeight") or 0) - (metrics.get("probeClientHeight") or 0)) - 2,
+          "probe output scrolled to its tail ([exit=N] reachable)")
+    check(metrics.get("commandScrollTop", 0) >= max(0, (metrics.get("commandScrollHeight") or 0) - (metrics.get("commandClientHeight") or 0)) - 2,
+          "command output scrolled to its tail ([exit=N] reachable)")
 
 
 class QuietHandler(SimpleHTTPRequestHandler):

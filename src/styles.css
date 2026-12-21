@@ -1,11 +1,26 @@
-/* Phase 3b: forced dark theme, safe areas, bidi-safe output.
-   Palette (deep neutral, layered):
+/* Phase 5b: forced dark theme, safe areas, bidi-safe output, and a calm
+   non-overlapping layout.
+   Palette (deep neutral, layered, unchanged):
      app background  #0c1118   header shares it (paints the top inset)
      surfaces        #141c26   probe panel / composer
      raised          #1a2432   other bubbles / input / setup log
      output block    #090e14   command output, bordered, distinct
      text            #f2f6fb   primary, #aebacd secondary (readable in daylight)
-     accent          #3b82f6   familiar blue, brightened for dark contrast */
+     accent          #3b82f6   familiar blue, brightened for dark contrast
+
+   Layout contract (phase 5b, from the 0.5.0 on-phone screenshot A1974869
+   where the probe button was clipped under the header and the command
+   panel was cramped):
+     - The app column is exactly one viewport tall and never scrolls as a
+       document; the header and composer never shrink.
+     - The probe/command panels may shrink, but only their OUTPUT regions
+       (setup log, probe log, command log) absorb the shrink through
+       min-height: 0 + internal scrolling. Panel heads (status text,
+       buttons, forms) are flex: 0 0 auto, so a control can never be
+       clipped or overlapped by a neighbouring section.
+     - The chat messages area is the only elastic region and always keeps
+       a usable minimum height. Output caps scale with the viewport
+       (dvh) so everything fits at 390x844 and 360x800 alike. */
 :root {
   color-scheme: dark;
   --bg: #0c1118;
@@ -47,45 +62,48 @@ body {
   min-width: 0;
   margin: 0 auto;
   background: var(--bg);
+  overflow: hidden;
 }
 
 .header {
   /* Top safe area: the header is the first element on screen and paints
      its (dark) background through the status-bar inset, so the title can
-     never draw under the clock (Redmi 12 / HyperOS evidence, phase 3a). */
-  padding: calc(14px + env(safe-area-inset-top, 0px)) 16px 8px;
+     never draw under the clock (Redmi 12 / HyperOS evidence, phase 3a).
+     flex-shrink: 0 — the header is never compressed by later panels. */
+  flex: 0 0 auto;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) 16px 10px;
   background: var(--bg);
 }
 
 .header h1 {
   margin: 0;
   font-size: 20px;
-  line-height: 1.35;
+  line-height: 1.3;
   overflow-wrap: anywhere;
 }
 
 .header p {
   margin: 4px 0 0;
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--text-secondary);
 }
 
 .messages {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 48px;
+  min-height: 48px;
   min-width: 0;
   overflow-y: auto;
   padding: 12px 16px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .bubble {
   max-width: 82%;
   padding: 10px 14px;
-  border-radius: 16px;
+  border-radius: 18px;
   background: var(--surface-raised);
   border: 1px solid var(--border);
   color: var(--text);
@@ -104,6 +122,7 @@ body {
 }
 
 .composer {
+  flex: 0 0 auto;
   display: flex;
   gap: 8px;
   min-width: 0;
@@ -116,13 +135,13 @@ body {
 .composer input {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
+  min-height: 48px;
   padding: 10px 14px;
   font-size: 16px;
   color: var(--text);
   background: var(--surface-raised);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   outline: none;
 }
 
@@ -130,14 +149,15 @@ body {
 .composer input:focus { border-color: var(--accent); }
 
 .composer button {
-  min-height: 44px;
+  flex: 0 0 auto;
+  min-height: 48px;
   padding: 10px 18px;
   font-size: 15px;
   font-weight: 600;
   color: #ffffff;
   background: var(--accent);
   border: none;
-  border-radius: 12px;
+  border-radius: 14px;
   cursor: pointer;
 }
 
@@ -146,28 +166,34 @@ body {
 .probe-panel button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
 
 .probe-panel {
-  padding: 10px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   min-width: 0;
-  /* Phase 5: the command panel below adds fixed height, so both panels
-     may shrink and scroll internally instead of pushing the whole page
-     (header included) into document scroll at short viewports. */
-  flex: 0 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  /* May shrink when the viewport is short, but only the output regions
+     inside it absorb the shrink (they scroll internally); the status
+     line and the probe button below are flex: 0 0 auto and are never
+     clipped. The panel itself never scrolls. */
+  flex: 0 1 auto;
 }
 
 .probe-panel p {
-  margin: 0 0 10px;
+  margin: 0;
+  flex: 0 0 auto;
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
 
 .probe-panel button {
-  min-height: 44px;
+  flex: 0 0 auto;
+  width: 100%;
+  min-height: 48px;
   max-width: 100%;
   padding: 10px 18px;
   font-size: 15px;
@@ -175,7 +201,7 @@ body {
   color: #ffffff;
   background: var(--accent);
   border: none;
-  border-radius: 12px;
+  border-radius: 14px;
   cursor: pointer;
   overflow-wrap: anywhere;
 }
@@ -184,27 +210,34 @@ body {
 .probe-panel button:disabled { opacity: 0.6; cursor: wait; }
 
 /* Arabic setup/progress lines: RTL container, so Arabic sentences with
-   embedded numbers/paths keep the correct bidi order. */
+   embedded numbers/paths keep the correct bidi order. Above the probe
+   output in flow; capped + internally scrollable so a long setup can
+   never push the button or the next section out of the layout. */
 .setup-log {
   direction: rtl;
   text-align: right;
-  margin-top: 10px;
+  margin: 0;
+  flex: 0 1 auto;
+  min-height: 0;
   background: var(--surface-raised);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 8px 10px;
-  max-height: 118px;
+  border-radius: 14px;
+  padding: 8px 12px;
+  max-height: min(84px, 11dvh);
   overflow-y: auto;
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
 
 .setup-log div { margin: 0 0 2px; }
 
-/* The ONE command-output region (the fixed probe result). LTR, bidi-isolated,
-   wraps anywhere so long lines never push the page sideways. */
+/* Command-output regions (the fixed probe result + the free-command
+   result). LTR, bidi-isolated, wraps anywhere so long lines never push
+   the page sideways. The block itself is the only part of its panel
+   that shrinks/scrolls internally, so exit code + tail stay reachable
+   by scrolling the block, and caps scale down on short viewports. */
 .command-output,
 #probe-log {
   direction: ltr;
@@ -214,17 +247,23 @@ body {
   color: var(--output-text);
   border: 1px solid var(--output-border);
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: 14px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   line-height: 1.55;
-  max-height: 240px;
+  max-height: min(196px, 26dvh);
   max-width: 100%;
+  flex: 0 1 auto;
+  min-height: 0;
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
-  margin: 10px 0 0;
+  margin: 0;
+}
+
+#command-log {
+  max-height: min(132px, 18dvh);
 }
 
 /* Phase 4 chat bubbles: assistant reply on the opposite side from the
@@ -248,27 +287,32 @@ body {
 }
 
 /* Phase 5 free-command panel: docked above the chat composer, separate
-   from the chat transcript. Same dark surfaces; the output reuses the
-   single-result .command-output treatment. */
+   from the chat transcript. Same dark surfaces and the same shrink
+   contract as the probe panel: description + form never clip, only the
+   output block below them absorbs any shortage by scrolling internally. */
 .command-panel {
-  padding: 10px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
   border-top: 1px solid var(--border);
   background: var(--surface);
   min-width: 0;
-  flex: 0 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  flex: 0 1 auto;
 }
 
 .command-panel p {
-  margin: 0 0 10px;
+  margin: 0;
+  flex: 0 0 auto;
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
 
 .command-form {
+  flex: 0 0 auto;
   display: flex;
   gap: 8px;
   min-width: 0;
@@ -277,14 +321,14 @@ body {
 .command-form input {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
+  min-height: 48px;
   padding: 10px 14px;
   font-size: 16px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: var(--text);
   background: var(--surface-raised);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   outline: none;
 }
 
@@ -293,14 +337,15 @@ body {
 .command-form input:disabled { opacity: 0.65; }
 
 .command-form button {
-  min-height: 44px;
+  flex: 0 0 auto;
+  min-height: 48px;
   padding: 10px 18px;
   font-size: 15px;
   font-weight: 600;
   color: #ffffff;
   background: var(--accent);
   border: none;
-  border-radius: 12px;
+  border-radius: 14px;
   cursor: pointer;
 }
 
@@ -308,13 +353,15 @@ body {
 .command-form button:disabled { opacity: 0.55; cursor: default; }
 .command-form button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
 
-/* Command errors stay in their own RTL status line (never a chat bubble). */
+/* Command errors stay in their own RTL status line (never a chat bubble).
+   It sits in flow between the form and the output block via the panel's
+   uniform gap, so it can never overlay or clip neighbouring content. */
 .command-status {
   direction: rtl;
   text-align: right;
-  margin-top: 10px;
+  margin: 0;
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: #f3b8b8;
   overflow-wrap: anywhere;
 }

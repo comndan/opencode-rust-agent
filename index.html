@@ -15,7 +15,7 @@
     <main class="app">
       <header class="header">
         <h1>OpenCode Rust</h1>
-        <p>مرحلة 5 — محادثة حقيقية مع OpenCode وأوامر Linux حرة داخل بيئة لينكس معزولة بالتطبيق، بلا روت. أرسل رسالتك ويردّ OpenCode الحقيقي نفسه بالنماذج المجانية، أو شغّل أمرك الخاص من لوحة الأوامر أسفل المحادثة. زر الفحص في الأعلى ما زال للتحقق من البيئة.</p>
+        <p>مرحلة 5ب — محادثة OpenCode الحقيقية وأوامر Linux حرة داخل بيئة معزولة بلا روت هاتف. زر الفحص بالأعلى للتحقق من البيئة.</p>
       </header>
       <section class="probe-panel">
         <p id="probe-status">جارٍ التحقق من حالة البيئة...</p>
@@ -25,7 +25,7 @@
       </section>
       <section id="messages" class="messages" aria-live="polite"></section>
       <section class="command-panel">
-        <p>أوامر Linux حرة — اكتب أي أمر فيُشتغل داخل بيئة Linux المعزولة داخل التطبيق بلا روت هاتف، وتظهر نتيجته مع رمز الخروج. كل أمر مستقل: لا ينتقل مجلد العمل أو المتغيرات بين الأوامر. مهلة الأمر الواحد 180 ثانية.</p>
+        <p>أوامر حرة داخل Linux المعزول بلا روت هاتف. كل أمر مستقل من /root؛ cd والمتغيرات لا تستمر بين الأوامر. المهلة 180 ثانية.</p>
         <form id="command-form" class="command-form">
           <input id="command-input" type="text" dir="ltr" placeholder="echo $((2+3*4))" autocomplete="off" />
           <button id="command-run" type="submit">تشغيل الأمر</button>

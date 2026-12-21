@@ -111,6 +111,7 @@ probeBtn.addEventListener("click", async () => {
     // command-output block (#probe-log). No duplicate chat bubble.
     probeLog.textContent = output;
     probeLog.hidden = false;
+    probeLog.scrollTop = probeLog.scrollHeight;
   } catch (error) {
     errorText = String(error);
   } finally {
@@ -153,6 +154,7 @@ commandForm.addEventListener("submit", async (event) => {
     const output = await invoke("linux_command", { command });
     commandLog.textContent = output;
     commandLog.hidden = false;
+    commandLog.scrollTop = commandLog.scrollHeight;
     commandStatus.hidden = true;
     commandStatus.textContent = "";
   } catch (error) {
