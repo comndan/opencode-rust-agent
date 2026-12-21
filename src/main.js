@@ -4,14 +4,22 @@ import { listen } from "@tauri-apps/api/event";
 const messages = document.getElementById("messages");
 const form = document.getElementById("composer");
 const input = document.getElementById("message-input");
+const sendBtn = document.getElementById("send");
 const probeStatus = document.getElementById("probe-status");
 const probeBtn = document.getElementById("probe-btn");
 const probeLog = document.getElementById("probe-log");
 const setupLog = document.getElementById("setup-log");
 
-function addBubble(text, { mine = false } = {}) {
+let chatRunning = false;
+
+function addBubble(text, { mine = false, assistant = false, error = false, running = false } = {}) {
   const bubble = document.createElement("div");
-  bubble.className = "bubble" + (mine ? " mine" : "");
+  bubble.className =
+    "bubble" +
+    (mine ? " mine" : "") +
+    (assistant ? " assistant" : "") +
+    (error ? " error" : "") +
+    (running ? " running" : "");
   bubble.textContent = text;
   messages.appendChild(bubble);
   messages.scrollTop = messages.scrollHeight;
@@ -28,13 +36,43 @@ function appendSetupLine(line) {
   setupLog.scrollTop = setupLog.scrollHeight;
 }
 
-form.addEventListener("submit", (event) => {
+function refreshSendState() {
+  sendBtn.disabled = chatRunning || !input.value.trim();
+}
+
+input.addEventListener("input", refreshSendState);
+
+form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (chatRunning) return;
   const text = input.value.trim();
   if (!text) return;
   addBubble(text, { mine: true });
   input.value = "";
-  input.focus();
+  // One running bubble, in place: it becomes the assistant reply on
+  // success or the error bubble on failure (never duplicated).
+  const statusBubble = addBubble("جارٍ انتظار رد OpenCode الحقيقي داخل بيئة لينكس...", {
+    assistant: true,
+    running: true,
+  });
+  chatRunning = true;
+  input.disabled = true;
+  refreshSendState();
+  try {
+    const reply = await invoke("chat_send", { text });
+    statusBubble.classList.remove("running");
+    statusBubble.textContent = reply.text;
+  } catch (error) {
+    statusBubble.classList.remove("running");
+    statusBubble.classList.add("error");
+    statusBubble.textContent = "خطأ: " + String(error);
+  } finally {
+    chatRunning = false;
+    input.disabled = false;
+    refreshSendState();
+    input.focus();
+    messages.scrollTop = messages.scrollHeight;
+  }
 });
 
 async function refreshStatus() {
@@ -80,4 +118,5 @@ probeBtn.addEventListener("click", async () => {
   }
 });
 
+refreshSendState();
 refreshStatus();

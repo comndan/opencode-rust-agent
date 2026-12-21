@@ -220,3 +220,32 @@ body {
   word-break: break-word;
   margin: 10px 0 0;
 }
+
+/* Phase 4 chat bubbles: assistant reply on the opposite side from the
+   user's own (blue, .mine) bubbles; the running state is dimmed; errors
+   reuse the dark output surfaces with a muted red border/text. */
+.bubble.assistant {
+  align-self: flex-end;
+  background: var(--surface-raised);
+}
+
+.bubble.running {
+  opacity: 0.72;
+}
+
+.bubble.error {
+  align-self: flex-end;
+  background: var(--output-bg);
+  border-color: #6e3434;
+  color: #f3b8b8;
+  font-size: 13px;
+}
+
+.composer button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.composer input:disabled {
+  opacity: 0.65;
+}

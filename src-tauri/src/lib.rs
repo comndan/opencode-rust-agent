@@ -1,8 +1,10 @@
-//! Phase 3b: run the REAL OpenCode binary on-device, from inside this
+//! Phases 3a-3b: run the REAL OpenCode binary on-device, from inside this
 //! Tauri/Rust app, in an isolated proot-style Linux userspace.
-//! (The phase 3a fixed probe is unchanged; 3b only stabilizes signing,
-//! preserves the provisioned rootfs across app updates, and fixes the
-//! dark safe-area UI.)
+//! Phase 4 adds real chat: the composer sends to `opencode run` headlessly
+//! inside the same provisioned rootfs (free models inside OpenCode itself;
+//! no keys, no accounts, no client impersonation). The phase 3a fixed
+//! probe is unchanged; 3b stabilized signing, preserved the provisioned
+//! rootfs across app updates, and fixed the dark safe-area UI.
 //!
 //! Bundled proot (in the APK as native libraries; see THIRD_PARTY.md and
 //! the Android workflow) runs a pinned Ubuntu Base rootfs extracted into
@@ -11,9 +13,9 @@
 //! (uname/id/opencode --version/opencode --help) proves it runs and its
 //! real output goes to the chat screen.
 //!
-//! NOT here: model chat, shell/commands UI, file editing, MCP/plugins,
-//! accounts/keys, and any root/su/KernelSU. Downloads are SHA-256
-//! verified before anything is unpacked or executed.
+//! NOT here: shell/commands UI, file editing, MCP/plugins, accounts/keys,
+//! and any root/su/KernelSU. Downloads are SHA-256 verified before
+//! anything is unpacked or executed.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -55,6 +57,7 @@ fn marker_content_matches(content: &str) -> bool {
 const PROGRESS_EVENT: &str = "setup://progress";
 // Bounded probe: a hung guest must not hang the app forever.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+const CHAT_TIMEOUT: Duration = Duration::from_secs(180);
 // Downloads: allow slow connections, but not an endless trickle.
 const DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
 
@@ -64,12 +67,25 @@ pub struct ProbeStatus {
     detail: String,
 }
 
+#[derive(Serialize)]
+pub struct ChatReply {
+    text: String,
+}
+
+/// Parsed `opencode run --format json` NDJSON output.
+struct ParsedChat {
+    text: String,
+    session_id: Option<String>,
+    error: Option<String>,
+}
+
 struct Paths {
     rootfs: PathBuf,
     cache_dir: PathBuf,
     ubuntu_tar: PathBuf,
     opencode_tgz: PathBuf,
     marker: PathBuf,
+    chat_session: PathBuf,
     proot_tmp: PathBuf,
     native_dir: PathBuf,
 }
@@ -148,6 +164,7 @@ fn collect_paths(app: &AppHandle) -> Result<Paths, String> {
         ubuntu_tar: linux_home.join("cache/ubuntu-base.tar.gz"),
         opencode_tgz: linux_home.join("cache/opencode.tgz"),
         marker: linux_home.join(".opencode-rust-ready"),
+        chat_session: linux_home.join("chat-session.txt"),
         proot_tmp: linux_home.join("proot-tmp"),
         native_dir,
     })
@@ -470,10 +487,11 @@ fn extract_opencode_member(tgz: &Path, dest: &Path) -> Result<(), String> {
     ))
 }
 
-/// Run the ONE fixed probe inside the guest: uname, id, then the real
-/// OpenCode binary's --version and first --help lines. No user input,
-/// no shell exposed to the UI, no root.
-fn run_probe(paths: &Paths) -> Result<String, String> {
+/// Build a proot command that execs `guest_argv` directly inside the guest
+/// (no guest shell unless the argv itself is one). The host environment is
+/// cleared; the guest sees only the fixed env below, exactly like the
+/// phase-3a probe.
+fn guest_command(paths: &Paths, guest_argv: &[String]) -> Result<Command, String> {
     let proot = paths.native_dir.join("libproot.so");
     let loader = paths.native_dir.join("libproot-loader.so");
     if !proot.is_file() {
@@ -489,9 +507,6 @@ fn run_probe(paths: &Paths) -> Result<String, String> {
     fs::create_dir_all(paths.rootfs.join("root"))
         .map_err(|e| format!("تعذّر إنشاء مجلد العمل داخل بيئة لينكس: {e}"))?;
 
-    let script = "echo '== uname =='; uname -m; id; \
-                  echo '== opencode --version =='; /usr/local/bin/opencode --version; \
-                  echo '== opencode --help =='; /usr/local/bin/opencode --help 2>&1 | head -n 8";
     let rootfs_arg = format!("--rootfs={}", paths.rootfs.display());
     let shm_bind = format!("--bind={}:/dev/shm", paths.rootfs.join("tmp").display());
 
@@ -515,29 +530,58 @@ fn run_probe(paths: &Paths) -> Result<String, String> {
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "TERM=xterm-256color",
         "TMPDIR=/tmp",
-        "/bin/sh",
-        "-c",
-        script,
     ]);
+    cmd.args(guest_argv);
     cmd.env_clear()
         .env("PROOT_LOADER", &loader)
         .env("PROOT_TMP_DIR", &paths.proot_tmp)
         .env("LD_LIBRARY_PATH", &paths.native_dir)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    Ok(cmd)
+}
 
+struct CapturedOutput {
+    stdout: String,
+    stderr: String,
+    code: String,
+    timed_out: bool,
+}
+
+/// Spawn the guest command, optionally feed it stdin bytes, capture
+/// stdout/stderr on threads, and kill it after `timeout`.
+fn run_guest_capture(
+    mut cmd: Command,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<CapturedOutput, String> {
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("تعذّر تشغيل proot المضمّن: {e}"))?;
+        .map_err(|e| format!("تعذّر تشغيل بيئة لينكس داخل التطبيق: {e}"))?;
+    // Write stdin on its own thread so a large message cannot deadlock
+    // against a guest that is slow to read.
+    let stdin_thread = match (stdin_data, child.stdin.take()) {
+        (Some(data), Some(mut stdin)) => {
+            let owned = data.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            }))
+        }
+        _ => None,
+    };
     let mut out_pipe = child
         .stdout
         .take()
-        .ok_or_else(|| "تعذّر التقاط مخرجات الفحص.".to_string())?;
+        .ok_or_else(|| "تعذّر التقاط مخرجات بيئة لينكس.".to_string())?;
     let mut err_pipe = child
         .stderr
         .take()
-        .ok_or_else(|| "تعذّر التقاط مخرجات الفحص.".to_string())?;
+        .ok_or_else(|| "تعذّر التقاط مخرجات بيئة لينكس.".to_string())?;
     let out_thread = std::thread::spawn(move || {
         let mut v = Vec::new();
         let _ = out_pipe.read_to_end(&mut v);
@@ -549,12 +593,12 @@ fn run_probe(paths: &Paths) -> Result<String, String> {
         v
     });
 
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     loop {
         match child
             .try_wait()
-            .map_err(|e| format!("تعذّر انتظار نتيجة الفحص: {e}"))?
+            .map_err(|e| format!("تعذّر انتظار نتيجة التشغيل: {e}"))?
         {
             Some(_) => break,
             None => {
@@ -569,12 +613,40 @@ fn run_probe(paths: &Paths) -> Result<String, String> {
     }
     let status = child
         .wait()
-        .map_err(|e| format!("تعذّر قراءة كود خروج الفحص: {e}"))?;
+        .map_err(|e| format!("تعذّر قراءة كود الخروج: {e}"))?;
+    if let Some(handle) = stdin_thread {
+        let _ = handle.join();
+    }
     let out_bytes = out_thread.join().unwrap_or_default();
     let err_bytes = err_thread.join().unwrap_or_default();
+    Ok(CapturedOutput {
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+        code: status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string()),
+        timed_out,
+    })
+}
 
-    let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
-    let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+/// Run the ONE fixed probe inside the guest: uname, id, then the real
+/// OpenCode binary's --version and first --help lines. No user input,
+/// no shell exposed to the UI, no root.
+fn run_probe(paths: &Paths) -> Result<String, String> {
+    let script = "echo '== uname =='; uname -m; id; \
+                  echo '== opencode --version =='; /usr/local/bin/opencode --version; \
+                  echo '== opencode --help =='; /usr/local/bin/opencode --help 2>&1 | head -n 8";
+    let argv: Vec<String> = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+    ];
+    let cmd = guest_command(paths, &argv)?;
+    let cap = run_guest_capture(cmd, None, PROBE_TIMEOUT)?;
+
+    let mut text = cap.stdout.clone();
+    let err_text = cap.stderr.clone();
     if !err_text.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -585,15 +657,250 @@ fn run_probe(paths: &Paths) -> Result<String, String> {
     if text.trim().is_empty() {
         text.push_str("(لا مخرجات من الفحص)");
     }
-    let code = status
-        .code()
-        .map(|c| c.to_string())
-        .unwrap_or_else(|| "signal".to_string());
-    text.push_str(&format!("\n[exit={code}]"));
-    if timed_out {
+    text.push_str(&format!("\n[exit={}]", cap.code));
+    if cap.timed_out {
         text.push_str("\n[انتهت مهلة الفحص وتم إيقافه]");
     }
     Ok(text)
+}
+
+/// Remove ANSI CSI/OSC escape sequences from captured guest output.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc == '\u{7}' {
+                            break;
+                        }
+                        if nc == '\u{1b}' {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Last few lines of guest stderr, ANSI-free and length-capped, for the
+/// user-facing error bubble.
+fn stderr_tail(s: &str) -> String {
+    let clean = strip_ansi(s);
+    let lines: Vec<&str> = clean.lines().collect();
+    let start = lines.len().saturating_sub(8);
+    let joined = lines[start..].join("\n");
+    let max_chars = 800;
+    if joined.chars().count() > max_chars {
+        let skip = joined.chars().count() - max_chars;
+        joined.chars().skip(skip).collect()
+    } else {
+        joined
+    }
+}
+
+fn extract_error_message(event: &serde_json::Value) -> String {
+    let candidates = [
+        event.pointer("/error/data/message"),
+        event.pointer("/error/message"),
+        event.pointer("/part/error/data/message"),
+        event.pointer("/part/error/message"),
+        event.pointer("/part/message"),
+        event.get("message"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(s) = candidate.as_str() {
+            if !s.trim().is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    let fallback = event
+        .get("error")
+        .cloned()
+        .unwrap_or_else(|| event.clone());
+    fallback.to_string().chars().take(400).collect()
+}
+
+/// Parse `opencode run --format json` NDJSON: concatenate text parts
+/// (latest text per part id, in first-seen order), remember the session
+/// id, and capture the first error event if any.
+fn parse_chat_output(stdout: &str) -> ParsedChat {
+    let mut order: Vec<String> = Vec::new();
+    let mut texts: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut session_id: Option<String> = None;
+    let mut error: Option<String> = None;
+    for line in stdout.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if session_id.is_none() {
+            if let Some(s) = value.get("sessionID").and_then(|v| v.as_str()) {
+                session_id = Some(s.to_string());
+            }
+        }
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some("text") => {
+                if let Some(part) = value.get("part") {
+                    let id = part
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let text = part
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !texts.contains_key(&id) {
+                        order.push(id.clone());
+                    }
+                    texts.insert(id, text);
+                }
+            }
+            Some("error") => {
+                if error.is_none() {
+                    error = Some(extract_error_message(&value));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    for id in &order {
+        if let Some(part_text) = texts.get(id) {
+            text.push_str(part_text);
+        }
+    }
+    ParsedChat {
+        text,
+        session_id,
+        error,
+    }
+}
+
+/// Session ids issued by OpenCode look like `ses_...`; anything else in
+/// our persistence file is ignored rather than passed to the CLI.
+fn valid_session_id(s: &str) -> bool {
+    s.len() >= 12
+        && s.starts_with("ses_")
+        && s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Phase 4 chat: send one user message to the REAL OpenCode CLI, headlessly
+/// inside the already-provisioned proot rootfs, and return its real reply.
+///
+/// Invocation (verified against the pinned binary's own `run --help` and
+/// exercised on a desktop build of the same 2.4.3): `opencode run
+/// --standalone --format json [--session <id>]` with the user text on
+/// stdin. The guest process is exec'd directly by proot (no `/bin/sh -c`
+/// anywhere), so the message text can never be shell-interpreted. No
+/// `--auto`: in non-interactive mode permission prompts are denied by
+/// default, keeping this slice chat-only (no file/shell tool execution).
+/// No model is pinned: signed out, the CLI itself offers the free
+/// `opencode/*` models and picks its default, so a free-model rotation
+/// needs no app update. Session continuity: the session id from the JSON
+/// events is persisted in app-private storage and passed back with
+/// `--session`; the CLI creates that session if it no longer exists.
+fn chat_send_blocking(app: &AppHandle, raw_text: &str) -> Result<ChatReply, String> {
+    let text = raw_text.trim();
+    if text.is_empty() {
+        return Err("الرسالة فارغة.".to_string());
+    }
+    let paths = collect_paths(app)?;
+    if !paths.is_installed() {
+        return Err(
+            "بيئة لينكس وOpenCode ليست جاهزة بعد في هذا التطبيق. اضغط زر «إعداد لينكس وتشغيل فحص OpenCode» أولاً حتى يكتمل التجهيز، ثم أعد إرسال رسالتك."
+                .to_string(),
+        );
+    }
+
+    let mut argv: Vec<String> = vec![
+        "/usr/local/bin/opencode".to_string(),
+        "run".to_string(),
+        "--standalone".to_string(),
+        "--format".to_string(),
+        "json".to_string(),
+    ];
+    if let Ok(saved) = fs::read_to_string(&paths.chat_session) {
+        let id = saved.trim();
+        if valid_session_id(id) {
+            argv.push("--session".to_string());
+            argv.push(id.to_string());
+        }
+    }
+
+    let cmd = guest_command(&paths, &argv)?;
+    let cap = run_guest_capture(cmd, Some(text.as_bytes()), CHAT_TIMEOUT)?;
+    let parsed = parse_chat_output(&cap.stdout);
+
+    if let Some(id) = &parsed.session_id {
+        if valid_session_id(id) {
+            let tmp = paths.chat_session.with_extension("tmp");
+            if fs::write(&tmp, id).is_ok() {
+                let _ = fs::rename(&tmp, &paths.chat_session);
+            }
+        }
+    }
+
+    let reply = strip_ansi(&parsed.text);
+    let reply = reply.trim().to_string();
+    let detail = parsed
+        .error
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| stderr_tail(&cap.stderr));
+    let detail = if detail.trim().is_empty() {
+        "(لا توجد تفاصيل إضافية من OpenCode)".to_string()
+    } else {
+        detail
+    };
+
+    if cap.timed_out {
+        return Err(format!(
+            "انتهت مهلة انتظار رد OpenCode بعد {} ثانية وتم إيقافه.\n{}",
+            CHAT_TIMEOUT.as_secs(),
+            detail
+        ));
+    }
+    if parsed.error.is_some() || cap.code != "0" {
+        return Err(format!(
+            "تعذّر الحصول على رد من OpenCode (رمز الخروج {}).\n{}",
+            cap.code, detail
+        ));
+    }
+    if reply.is_empty() {
+        return Err(format!("لم يصل رد نصي من OpenCode.\n{}", detail));
+    }
+    Ok(ChatReply { text: reply })
+}
+
+#[tauri::command]
+async fn chat_send(app: AppHandle, text: String) -> Result<ChatReply, String> {
+    match tauri::async_runtime::spawn_blocking(move || chat_send_blocking(&app, &text)).await {
+        Ok(result) => result,
+        Err(e) => Err(format!("تعطّل عمل المحادثة في الخلفية: {e}")),
+    }
 }
 
 fn setup_and_probe_blocking(app: &AppHandle) -> Result<String, String> {
@@ -680,6 +987,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strip_ansi_removes_csi_sequences() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m plain"), "red plain");
+    }
+
+    #[test]
+    fn parse_chat_output_collects_latest_text_per_part() {
+        let out = concat!(
+            "{\"type\":\"step_start\",\"sessionID\":\"ses_d680dd64dffeRNlzlSfwdBgwPn\",\"part\":{\"id\":\"prt_0\",\"type\":\"step-start\"}}\n",
+            "{\"type\":\"text\",\"sessionID\":\"ses_d680dd64dffeRNlzlSfwdBgwPn\",\"part\":{\"id\":\"prt_1\",\"type\":\"text\",\"text\":\"Hel\"}}\n",
+            "{\"type\":\"text\",\"sessionID\":\"ses_d680dd64dffeRNlzlSfwdBgwPn\",\"part\":{\"id\":\"prt_1\",\"type\":\"text\",\"text\":\"Hello\"}}\n",
+            "{\"type\":\"text\",\"sessionID\":\"ses_d680dd64dffeRNlzlSfwdBgwPn\",\"part\":{\"id\":\"prt_2\",\"type\":\"text\",\"text\":\" world\"}}\n"
+        );
+        let parsed = parse_chat_output(out);
+        assert_eq!(parsed.text, "Hello world");
+        assert_eq!(
+            parsed.session_id.as_deref(),
+            Some("ses_d680dd64dffeRNlzlSfwdBgwPn")
+        );
+        assert!(parsed.error.is_none());
+    }
+
+    #[test]
+    fn parse_chat_output_captures_error_event() {
+        let out = "{\"type\":\"error\",\"sessionID\":\"ses_d680dd64dffeRNlzlSfwdBgwPn\",\"error\":{\"data\":{\"message\":\"boom\"}}}\n";
+        let parsed = parse_chat_output(out);
+        assert_eq!(parsed.error.as_deref(), Some("boom"));
+        assert!(parsed.text.is_empty());
+    }
+
+    #[test]
+    fn session_id_validation() {
+        assert!(valid_session_id("ses_d680dd64dffeRNlzlSfwdBgwPn"));
+        assert!(!valid_session_id("abc"));
+        assert!(!valid_session_id("ses_short"));
+        assert!(!valid_session_id("ses_bad id!"));
+    }
+
+    #[test]
     fn marker_is_keyed_to_content_pins_only() {
         // Exact current contents count as installed...
         assert!(marker_content_matches(&provisioning_marker_content()));
@@ -701,7 +1046,7 @@ mod tests {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![probe_status, setup_and_probe])
+        .invoke_handler(tauri::generate_handler![probe_status, setup_and_probe, chat_send])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
