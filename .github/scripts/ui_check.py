@@ -17,7 +17,9 @@ then asserts the phase-3b layout contract:
 
 Honest limits: this is a desktop-Chromium render of the frontend only.
 It does NOT run the arm64 APK, an Android emulator, proot, or OpenCode,
-and the probe output is sample data injected by the mock. Screenshots are
+and the probe output is sample data injected by the mock. Chat replies are
+likewise sample data from a mocked chat_send; the real OpenCode CLI,
+proot and network are not exercised here. Screenshots are
 saved for human inspection as CI artifacts.
 """
 
@@ -49,6 +51,8 @@ USAGE
   opencode <subcommand> [flags] [<directory>]
 [exit=0]"""
 
+SAMPLE_REPLY = "هذا رد OpenCode التجريبي للتحقق من المحادثة."
+
 PROGRESS_LINES = [
     "بيئة لينكس وOpenCode جاهزان مسبقاً داخل التطبيق، لن يُعاد تنزيلهما.",
     "تشغيل الفحص داخل بيئة لينكس المعزولة (proot، بلا روت): uname و id و opencode --version",
@@ -73,6 +77,7 @@ INIT_SCRIPT = r"""
   }
   const SAMPLE = __SAMPLE_JSON__;
   const PROGRESS = __PROGRESS_JSON__;
+  const REPLY = __REPLY_JSON__;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
     unregisterListener: (_event, id) => callbacks.delete(id),
   };
@@ -112,13 +117,20 @@ INIT_SCRIPT = r"""
         }
         return SAMPLE;
       }
+      if (cmd === "chat_send") {
+        await new Promise((r) => setTimeout(r, 250));
+        if (String(args.text || "").includes("__CHAT_ERROR__")) {
+          throw new Error("تعذّر الحصول على رد من OpenCode (رمز الخروج 1).\nsample stderr line");
+        }
+        return { text: REPLY };
+      }
       return null;
     },
   };
 })();
 """.replace("__SAMPLE_JSON__", json.dumps(SAMPLE_OUTPUT, ensure_ascii=False)).replace(
     "__PROGRESS_JSON__", json.dumps(PROGRESS_LINES, ensure_ascii=False)
-)
+).replace("__REPLY_JSON__", json.dumps(SAMPLE_REPLY, ensure_ascii=False))
 
 METRICS_JS = r"""
 () => {
@@ -163,6 +175,10 @@ METRICS_JS = r"""
     probeLogCount: document.querySelectorAll('#probe-log').length,
     bubbleCount: document.querySelectorAll('#messages .bubble').length,
     outputBubbleCount: document.querySelectorAll('#messages .bubble.output, #messages .command-output').length,
+    assistantCount: document.querySelectorAll('#messages .bubble.assistant').length,
+    errorCount: document.querySelectorAll('#messages .bubble.error').length,
+    assistantText: (document.querySelector('#messages .bubble.assistant') || {}).textContent || "",
+    sendDisabled: document.getElementById('send').disabled,
     versionOccurrences: bodyText.split('opencode v2.4.3').length - 1,
     exitOccurrences: bodyText.split('[exit=0]').length - 1,
     probeText: probe.textContent,
@@ -206,6 +222,9 @@ def static_checks(failures):
         ('name="theme-color" content="#0c1118"' in html, "dark theme-color meta"),
         ("background:#0c1118" in html.replace(" ", ""), "inline first-frame dark background"),
         ("addBubble(output" not in js, "probe output is not duplicated into a chat bubble"),
+        ("chat_send" in js, "composer is wired to the real chat command"),
+        ("جارٍ انتظار رد OpenCode" in js, "running state is shown while chat is in flight"),
+        (".bubble.error" in css, "chat error bubble is styled"),
     ]
     for ok, label in checks:
         print(("PASS " if ok else "FAIL ") + "static: " + label)
@@ -239,8 +258,12 @@ def dynamic_checks(metrics, label, failures):
     check(metrics["setupDirection"] == "rtl", "Arabic setup log direction is rtl")
     check(metrics["setupChildCount"] >= 2, "Arabic setup progress lines reached the RTL log")
     check(metrics["outputRegionCount"] == 1 and metrics["probeLogCount"] == 1, "exactly one probe-output region")
-    check(metrics["bubbleCount"] == 1 and metrics["outputBubbleCount"] == 0,
-          "only the local message is a bubble; no duplicate output bubble")
+    check(metrics["bubbleCount"] == 4 and metrics["outputBubbleCount"] == 0,
+          "user+assistant+error bubbles only; probe output not duplicated into chat")
+    check(metrics["assistantCount"] == 1, "exactly one assistant reply bubble")
+    check(metrics["errorCount"] == 1, "exactly one error bubble from the mocked chat failure")
+    check(metrics["assistantText"] == SAMPLE_REPLY, "assistant bubble shows the mocked reply exactly once")
+    check(metrics["sendDisabled"] is True, "send stays disabled while the composer is empty")
     check(metrics["versionOccurrences"] == 1, "sample version string appears exactly once")
     check(metrics["exitOccurrences"] == 1, "[exit=0] appears exactly once")
     check((metrics["probeText"] or "").startswith("== uname =="), "probe output starts with the fixed probe")
@@ -311,6 +334,15 @@ def main():
                 page.wait_for_function(
                     "() => Array.from(document.querySelectorAll('#messages .bubble.mine'))"
                     ".some((b) => b.textContent.includes('رسالة تجريبية'))"
+                )
+                page.wait_for_function(
+                    "() => { const b = document.querySelector('#messages .bubble.assistant');"
+                    " return b && !b.classList.contains('running') && b.textContent.length > 0; }"
+                )
+                page.fill("#message-input", "__CHAT_ERROR__ probe")
+                page.click("#send")
+                page.wait_for_function(
+                    "() => document.querySelector('#messages .bubble.error') !== null"
                 )
                 metrics = page.evaluate(METRICS_JS)
                 shot = SHOT_DIR / f"ui-{width}x{height}.png"

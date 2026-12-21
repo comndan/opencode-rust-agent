@@ -271,7 +271,7 @@ jobs:
           echo "apksigner: $APKSIGNER"
           BADGING="$("$AAPT" dump badging "$APK")"
           printf '%s\n' "$BADGING" | grep -E "^(package:|application-label:|launchable-activity:|native-code:|sdkVersion:|targetSdkVersion:)"
-          printf '%s\n' "$BADGING" | grep -q "package: name='com.comndan.opcoderust' versionCode='3001' versionName='0.3.1'"
+          printf '%s\n' "$BADGING" | grep -q "package: name='com.comndan.opcoderust' versionCode='4000' versionName='0.4.0'"
           printf '%s\n' "$BADGING" | grep -q "application-label:'OpenCode Rust'"
           printf '%s\n' "$BADGING" | grep -qx "native-code: 'arm64-v8a'"
           printf '%s\n' "$BADGING" | grep -q "targetSdkVersion:'37'"
