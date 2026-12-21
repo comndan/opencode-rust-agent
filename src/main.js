@@ -25,6 +25,8 @@ const drawerBackdrop = $("drawer-backdrop");
 const drawerBtn = $("drawer-btn");
 const screenTitle = $("screen-title");
 const screenSubtitle = $("screen-subtitle");
+const settingsRootEl = $("settings-root");
+const settingsScrollEl = $("settings-scroll");
 
 // ---------- icons (inline SVG; no emoji, no external assets) ----------
 const ICONS = {
@@ -80,7 +82,7 @@ const SCREENS = {
   },
   settings: {
     title: "الإعدادات",
-    subtitle: "الوكلاء والمزودون وOpenCode وبيئة Linux والتطبيق",
+    subtitle: "مرحلة 6ب — أقسام الإعدادات كمجلدات، وكل قسم في صفحته الخاصة",
     drawer: "settings",
   },
 };
@@ -98,9 +100,51 @@ function showScreen(name) {
     item.classList.toggle("selected", item.dataset.nav === meta.drawer);
   });
   closeDrawer();
+  if (name === "settings") showSettingsRoot();
   if (name === "chat") messagesEl.scrollTop = messagesEl.scrollHeight;
   if (name === "terminal") terminalLog.scrollTop = terminalLog.scrollHeight;
 }
+
+const SETTINGS_PAGE_SUBTITLES = {
+  agents: "الإعدادات — الوكلاء وسياسة الموافقة",
+  providers: "الإعدادات — المزودون بلا مفتاح مضمّن",
+  opencode: "الإعدادات — OpenCode وحالته وإصداره",
+  linux: "الإعدادات — بيئة Linux وحجمها وحزمها",
+  chat: "الإعدادات — المحادثة والبيانات",
+  app: "الإعدادات — التطبيق والأذونات وحجم النص",
+};
+
+function showSettingsRoot() {
+  if (!settingsRootEl) return;
+  settingsRootEl.hidden = false;
+  document.querySelectorAll(".settings-page").forEach((page) => {
+    page.hidden = true;
+  });
+  if (currentScreen === "settings") {
+    screenTitle.textContent = SCREENS.settings.title;
+    screenSubtitle.textContent = SCREENS.settings.subtitle;
+    settingsScrollEl.scrollTop = 0;
+  }
+}
+
+function openSettingsSection(name) {
+  const page = document.querySelector(`[data-settings-page="${name}"]`);
+  if (!page || !settingsRootEl) return;
+  settingsRootEl.hidden = true;
+  document.querySelectorAll(".settings-page").forEach((entry) => {
+    entry.hidden = entry !== page;
+  });
+  screenTitle.textContent = SCREENS.settings.title;
+  screenSubtitle.textContent = SETTINGS_PAGE_SUBTITLES[name] || SCREENS.settings.subtitle;
+  settingsScrollEl.scrollTop = 0;
+}
+
+document.querySelectorAll("[data-settings-open]").forEach((btn) => {
+  btn.addEventListener("click", () => openSettingsSection(btn.dataset.settingsOpen));
+});
+document.querySelectorAll("[data-settings-back]").forEach((btn) => {
+  btn.addEventListener("click", showSettingsRoot);
+});
 
 function openDrawer() {
   drawerEl.hidden = false;
@@ -450,7 +494,7 @@ async function refreshSettings() {
     $("set-opencode-size").textContent = snap.installed ? formatBytes(snap.opencode_bytes) : "غير مُعدّة بعد";
     $("set-cache-size").textContent = formatBytes(snap.cache_bytes);
     $("set-env-status").textContent = ready;
-    $("set-app-version").textContent = snap.app_version || "0.6.0";
+    $("set-app-version").textContent = snap.app_version || "0.6.1";
     $("set-last-error").textContent = snap.last_error || "لا أخطاء مسجّلة بعد.";
   } catch (error) {
     loadError.hidden = false;
@@ -488,7 +532,7 @@ document.querySelectorAll('input[name="text-size"]').forEach((radio) => {
 });
 
 $("agent-opencode-open").addEventListener("click", () => {
-  $("settings-opencode").scrollIntoView({ behavior: "smooth", block: "start" });
+  openSettingsSection("opencode");
 });
 
 $("connection-test-btn").addEventListener("click", async (event) => {

@@ -23,8 +23,10 @@ and asserts the phase-6 batch-1 contract:
     disabled, restart note appended
   * probe screen: Arabic progress in its RTL log, probe output in
     exactly ONE LTR bidi-isolated region ending [exit=0]
-  * settings screen: six sections in order (الوكلاء، المزودون،
-    OpenCode، بيئة Linux، المحادثة والبيانات، التطبيق), approval-mode
+  * settings screen (phase 6b): a root page with the six sections as
+    folder entries (الوكلاء، المزودون، OpenCode، بيئة Linux، المحادثة
+    والبيانات، التطبيق); each folder opens ONLY its own page and its
+    back control returns to the root, approval-mode
     and text-size selections persisted through the mock and applied
     (large text visibly grows), connection-test result shown,
     reset-chat two-step confirmation, permissions button status,
@@ -142,7 +144,7 @@ INIT_SCRIPT = r"""
           detail: "بيئة لينكس وOpenCode جاهزان داخل التطبيق.",
           ubuntu_version: "24.04.5",
           opencode_version: "2.4.3",
-          app_version: "0.6.0",
+          app_version: "0.6.1",
           rootfs_bytes: 320 * 1024 * 1024,
           opencode_bytes: 123 * 1024 * 1024,
           cache_bytes: 0,
@@ -281,6 +283,12 @@ SETTINGS_CAPTURE_JS = r"""
   const assistant = document.querySelector('#messages .assistant-text');
   return {
     sectionIds: Array.from(document.querySelectorAll('.settings-section')).map((s) => s.id),
+    rootVisible: (() => { const r = document.getElementById('settings-root'); return !!r && !r.hidden && r.offsetParent !== null; })(),
+    visiblePageIds: Array.from(document.querySelectorAll('.settings-page')).filter((el) => !el.hidden && el.offsetParent !== null).map((el) => el.id),
+    folderKeys: Array.from(document.querySelectorAll('[data-settings-open]')).map((el) => el.dataset.settingsOpen),
+    folderCount: document.querySelectorAll('[data-settings-open]').length,
+    folderHeights: heights('.settings-folder'),
+    backCount: document.querySelectorAll('[data-settings-back]').length,
     policyChecked: (document.querySelector('input[name="policy-mode"]:checked') || {}).value || "",
     textSizeChecked: (document.querySelector('input[name="text-size"]:checked') || {}).value || "",
     bodyLarge: document.body.classList.contains('text-large'),
@@ -374,7 +382,14 @@ def static_checks(failures):
         (".bubble.error" in css or ".error-turn" in css, "chat error state is styled"),
         ("height: 100dvh" in css, "app column is exactly one viewport tall (phase 6)"),
         (".screen" in css and "flex: 1 1 auto" in css, "exactly one flexible screen region at a time"),
-        ("مرحلة 6" in html, "phase-6 header copy present"),
+        ("مرحلة 6ب" in html, "phase-6b header copy present"),
+        ('id="settings-root"' in html and html.count('data-settings-open=') == 6, "settings root shows six folder entries"),
+        (all(f'id="settings-open-{k}"' in html for k in ("agents", "providers", "opencode", "linux", "chat", "app")), "one folder entry per settings section"),
+        (html.count('class="settings-section settings-page"') == 6, "six settings pages, one per section"),
+        (html.count('data-settings-back') == 6, "one back control per settings page"),
+        (".settings-folder" in css and ".settings-back" in css, "settings folders and back controls are styled"),
+        ("function openSettingsSection" in js and "function showSettingsRoot" in js, "settings folder navigation is wired"),
+        ('openSettingsSection("opencode")' in js, "agent card opens the OpenCode settings page"),
         ("probeLog.scrollTop = probeLog.scrollHeight" in js, "filled probe output scrolls to its tail so [exit=N] is visible"),
         ("terminalLog.scrollTop = terminalLog.scrollHeight" in js, "terminal transcript stays pinned to its tail"),
     ]
@@ -465,6 +480,23 @@ def dynamic_checks(cap, label, failures):
     # Settings
     check(settings.get("sectionIds") == ["settings-agents", "settings-providers", "settings-opencode", "settings-linux", "settings-chat", "settings-app"],
           f"settings renders the six sections in order (got {settings.get('sectionIds')})")
+    check(settings.get("rootVisible") is True, "settings root (folder list) is visible instead of stacked section bodies")
+    check(settings.get("visiblePageIds") == [], f"no section page is visible while the settings root is shown (got {settings.get('visiblePageIds')})")
+    check(settings.get("folderKeys") == ["agents", "providers", "opencode", "linux", "chat", "app"],
+          f"settings root folders are the six sections in order (got {settings.get('folderKeys')})")
+    check(settings.get("folderCount") == 6, "settings root has exactly six folder entries")
+    check(all(h >= 48 for h in (settings.get("folderHeights") or [0])), "settings folder rows are at least 48dp tall")
+    check(settings.get("backCount") == 6, "each settings page has exactly one back control (six total)")
+    nav = cap.get("settingsNav") or []
+    expected_nav = {"agents": "settings-agents", "providers": "settings-providers", "opencode": "settings-opencode", "linux": "settings-linux", "chat": "settings-chat", "app": "settings-app"}
+    check([n.get("opened") for n in nav] == list(expected_nav), f"every settings folder was opened (got {[n.get('opened') for n in nav]})")
+    for entry in nav:
+        key = entry.get("opened")
+        check(entry.get("rootVisible") is False, f"settings root hides when {key} opens")
+        check(entry.get("visiblePageIds") == [expected_nav.get(key)], f"{key} folder opens only its own settings page (got {entry.get('visiblePageIds')})")
+        check((entry.get("backHeight") or 0) >= 48, f"{key} back control is at least 48dp tall")
+        check(entry.get("titleText") == "الإعدادات", f"top bar title stays الإعدادات inside {key}")
+        check((entry.get("scrollerScrollWidth") or 999999) <= (entry.get("scrollerClientWidth") or 0) + 1, f"{key} page has no horizontal overflow")
     check(settings.get("policyChecked") == "direct", "approval-mode selection applied and persisted")
     check("حُفظت الإعدادات" in (settings.get("policyStatus") or ""), "policy save confirmation shown")
     check(settings.get("textSizeChecked") == "large" and settings.get("bodyLarge") is True, "large text-size selection applied")
@@ -474,7 +506,7 @@ def dynamic_checks(cap, label, failures):
           "connection test shows the real-result format from inside Linux")
     check("تم مسح جلسة" in (settings.get("resetStatus") or ""), "reset chat session completed after confirmation")
     check("فُتحت صفحة أذونات" in (settings.get("permissionsStatus") or ""), "open-permissions button reports its result")
-    check(settings.get("appVersion") == "0.6.0", "settings app version is 0.6.0")
+    check(settings.get("appVersion") == "0.6.1", "settings app version is 0.6.1")
     check("حزمة" in (settings.get("packageCount") or ""), "settings shows the installed-package count")
     check("جاهز" in (settings.get("agentStatus") or ""), "agents section shows the ready state")
     check(all(h >= 44 for h in (settings.get("choiceHeights") or [0])), "settings choice rows are at least 44dp tall")
@@ -607,41 +639,56 @@ def main():
                 chat_cap = page.evaluate(CHAT_CAPTURE_JS)
                 page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-chat-done.png"))
 
-                # Drawer -> settings (pinned bottom item): policy, text
-                # size, connection test, reset two-step, permissions.
+                # Drawer -> settings root: six folders, each opening only
+                # its own page; back returns to the root. Interactions that
+                # lived in the stacked page now run inside their section.
                 page.click("#drawer-btn")
                 page.wait_for_selector("#drawer", state="visible")
                 page.click("#drawer-settings")
                 page.wait_for_selector("#screen-settings", state="visible")
-                page.wait_for_function(
-                    "() => document.getElementById('set-package-count').textContent.includes('حزمة')"
-                )
-                page.check('input[name="text-size"][value="large"]')
-                page.wait_for_function(
-                    "() => document.body.classList.contains('text-large')"
-                    " && document.getElementById('textsize-status').textContent.includes('حُفظت')"
-                )
-                page.check('input[name="policy-mode"][value="direct"]')
-                page.wait_for_function(
-                    "() => document.getElementById('policy-status').textContent.includes('حُفظت')"
-                )
-                page.click("#connection-test-btn")
-                page.wait_for_function(
-                    "() => document.getElementById('connection-result').textContent.includes('ناجح')"
-                )
-                page.click("#reset-chat-btn")
-                page.wait_for_selector("#reset-confirm", state="visible")
-                page.click("#reset-cancel-btn")
-                page.wait_for_selector("#reset-confirm", state="hidden")
-                page.click("#reset-chat-btn")
-                page.click("#reset-confirm-btn")
-                page.wait_for_function(
-                    "() => document.getElementById('reset-status').textContent.includes('تم مسح جلسة')"
-                )
-                page.click("#open-permissions-btn")
-                page.wait_for_function(
-                    "() => document.getElementById('permissions-status').textContent.includes('فُتحت صفحة أذونات')"
-                )
+                page.wait_for_selector("#settings-root", state="visible")
+                page.wait_for_selector('[data-settings-open="agents"]', state="visible")
+                page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-settings-root.png"))
+                settings_nav = []
+                section_order = [("agents", "settings-agents"), ("providers", "settings-providers"), ("opencode", "settings-opencode"), ("linux", "settings-linux"), ("chat", "settings-chat"), ("app", "settings-app")]
+                for key, sid in section_order:
+                    page.click('[data-settings-open="' + key + '"]')
+                    page.wait_for_selector("#" + sid, state="visible")
+                    page.wait_for_function("() => { const r = document.getElementById('settings-root'); const vis = Array.from(document.querySelectorAll('.settings-page')).filter((el) => !el.hidden && el.offsetParent !== null).map((el) => el.id); return r.hidden && vis.length === 1 && vis[0] === '" + sid + "'; }")
+                    nav_cap = page.evaluate("""(key) => { const scroller = document.getElementById('settings-scroll'); const root = document.getElementById('settings-root'); const page = document.querySelector('.settings-page:not([hidden])'); const back = page ? page.querySelector('[data-settings-back]') : null; return { opened: key, rootVisible: !!root && !root.hidden && root.offsetParent !== null, visiblePageIds: Array.from(document.querySelectorAll('.settings-page')).filter((el) => !el.hidden && el.offsetParent !== null).map((el) => el.id), backHeight: back ? back.getBoundingClientRect().height : 0, titleText: document.getElementById('screen-title').textContent, scrollerScrollWidth: scroller.scrollWidth, scrollerClientWidth: scroller.clientWidth }; }""", key)
+                    settings_nav.append(nav_cap)
+                    page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-settings-{key}.png"))
+                    if key == "agents":
+                        page.check('input[name="policy-mode"][value="direct"]')
+                        page.wait_for_function("() => document.getElementById('policy-status').textContent.includes('حُفظت')")
+                    elif key == "providers":
+                        page.click("#connection-test-btn")
+                        page.wait_for_function("() => document.getElementById('connection-result').textContent.includes('ناجح')")
+                    elif key == "linux":
+                        page.wait_for_function("() => document.getElementById('set-package-count').textContent.includes('حزمة')")
+                    elif key == "chat":
+                        page.click("#reset-chat-btn")
+                        page.wait_for_selector("#reset-confirm", state="visible")
+                        page.click("#reset-cancel-btn")
+                        page.wait_for_selector("#reset-confirm", state="hidden")
+                        page.click("#reset-chat-btn")
+                        page.click("#reset-confirm-btn")
+                        page.wait_for_function("() => document.getElementById('reset-status').textContent.includes('تم مسح جلسة')")
+                    elif key == "app":
+                        page.check('input[name="text-size"][value="large"]')
+                        page.wait_for_function("() => document.body.classList.contains('text-large') && document.getElementById('textsize-status').textContent.includes('حُفظت')")
+                        page.click("#open-permissions-btn")
+                        page.wait_for_function("() => document.getElementById('permissions-status').textContent.includes('فُتحت صفحة أذونات')")
+                    page.click("#" + sid + " [data-settings-back]")
+                    page.wait_for_selector("#settings-root", state="visible")
+                    page.wait_for_selector("#" + sid, state="hidden")
+                # Agents card shortcut lands on the OpenCode page, back to root.
+                page.click('[data-settings-open="agents"]')
+                page.wait_for_selector("#settings-agents", state="visible")
+                page.click("#agent-opencode-open")
+                page.wait_for_selector("#settings-opencode", state="visible")
+                page.click("#settings-opencode [data-settings-back]")
+                page.wait_for_selector("#settings-root", state="visible")
                 settings_cap = page.evaluate(SETTINGS_CAPTURE_JS)
                 layout_cap = page.evaluate(LAYOUT_CAPTURE_JS)
                 page.screenshot(path=str(SHOT_DIR / f"ui-{width}x{height}-settings.png"))
@@ -652,6 +699,7 @@ def main():
                     "terminalErrorText": terminal_error_text,
                     "probe": probe_cap,
                     "settings": settings_cap,
+                    "settingsNav": settings_nav,
                     "layout": layout_cap,
                 }
                 print(f"[{label}] captures: " + json.dumps(cap, ensure_ascii=False, sort_keys=True)[:3000])

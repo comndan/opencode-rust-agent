@@ -20,7 +20,7 @@
         </button>
         <div class="topbar-titles">
           <h1 id="screen-title">المحادثة</h1>
-          <p id="screen-subtitle">مرحلة 6 — OpenCode الحقيقي داخل Linux معزول، بلا روت هاتف</p>
+          <p id="screen-subtitle">مرحلة 6ب — OpenCode الحقيقي داخل Linux معزول، بلا روت هاتف</p>
         </div>
       </header>
 
@@ -106,8 +106,44 @@
       <section id="screen-settings" class="screen" data-panel="settings" hidden>
         <div class="scroll-area settings-scroll" id="settings-scroll">
           <p id="settings-load-error" class="error-line" dir="rtl" hidden></p>
+          <div id="settings-root" class="settings-root">
+          <p class="screen-intro">اختر قسماً كمجلد، وكل قسم يفتح صفحته الخاصة بإعداداته فقط.</p>
+          <button id="settings-open-agents" class="settings-folder" type="button" data-settings-open="agents">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+            <span class="tool-text"><strong>الوكلاء</strong><small>OpenCode وسياسة موافقة الوكيل والصلاحيات الروتينية</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          <button id="settings-open-providers" class="settings-folder" type="button" data-settings-open="providers">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+            <span class="tool-text"><strong>المزودون</strong><small>OpenCode المجاني داخل OpenCode نفسه، بلا مفتاح ولا حساب</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          <button id="settings-open-opencode" class="settings-folder" type="button" data-settings-open="opencode">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+            <span class="tool-text"><strong>OpenCode</strong><small>الحالة والإصدار 2.4.3</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          <button id="settings-open-linux" class="settings-folder" type="button" data-settings-open="linux">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+            <span class="tool-text"><strong>بيئة Linux</strong><small>Ubuntu 24.04.5 ومساحة البيئة والحزم المثبتة</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          <button id="settings-open-chat" class="settings-folder" type="button" data-settings-open="chat">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+            <span class="tool-text"><strong>المحادثة والبيانات</strong><small>جلسة محادثة OpenCode وحالة البيئة</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          <button id="settings-open-app" class="settings-folder" type="button" data-settings-open="app">
+            <span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+            <span class="tool-text"><strong>التطبيق</strong><small>النسخة وأذونات Android وحجم النص وآخر خطأ</small></span>
+            <span class="tool-arrow" aria-hidden="true">‹</span>
+          </button>
+          </div>
 
-          <section class="settings-section" id="settings-agents">
+
+          <section class="settings-section settings-page" id="settings-agents" data-settings-page="agents" hidden>
+            <button class="settings-back" type="button" data-settings-back><span aria-hidden="true">→</span><span>رجوع إلى أقسام الإعدادات</span></button>
+
             <h2>الوكلاء</h2>
             <div class="settings-card">
               <div class="info-row"><span>OpenCode</span><strong id="set-agent-status">جارٍ التحميل...</strong></div>
@@ -124,7 +160,9 @@
             <p class="settings-note">روت الهاتف/KernelSU: <strong>متوقف</strong> — لا يحاول التطبيق أي su. أي روت حقيقي لاحقاً يكون فقط عندما تطلب أنت ذلك أو تمنح الإذن بنفسك في KernelSU ثم تقوله في المحادثة أو تضغط زراً فيها.</p>
           </section>
 
-          <section class="settings-section" id="settings-providers">
+          <section class="settings-section settings-page" id="settings-providers" data-settings-page="providers" hidden>
+            <button class="settings-back" type="button" data-settings-back><span aria-hidden="true">→</span><span>رجوع إلى أقسام الإعدادات</span></button>
+
             <h2>المزودون</h2>
             <div class="settings-card">
               <div class="info-row"><span>OpenCode المجاني داخل OpenCode نفسه</span><strong id="set-provider-status">بلا مفتاح ولا حساب</strong></div>
@@ -134,7 +172,9 @@
             </div>
           </section>
 
-          <section class="settings-section" id="settings-opencode">
+          <section class="settings-section settings-page" id="settings-opencode" data-settings-page="opencode" hidden>
+            <button class="settings-back" type="button" data-settings-back><span aria-hidden="true">→</span><span>رجوع إلى أقسام الإعدادات</span></button>
+
             <h2>OpenCode</h2>
             <div class="settings-card">
               <div class="info-row"><span>الحالة</span><strong id="set-oc-status">جارٍ التحميل...</strong></div>
@@ -144,7 +184,9 @@
             </div>
           </section>
 
-          <section class="settings-section" id="settings-linux">
+          <section class="settings-section settings-page" id="settings-linux" data-settings-page="linux" hidden>
+            <button class="settings-back" type="button" data-settings-back><span aria-hidden="true">→</span><span>رجوع إلى أقسام الإعدادات</span></button>
+
             <h2>بيئة Linux</h2>
             <div class="settings-card">
               <div class="info-row"><span>النظام</span><strong id="set-linux-version">Ubuntu 24.04.5 · arm64</strong></div>
@@ -155,7 +197,9 @@
             </div>
           </section>
 
-          <section class="settings-section" id="settings-chat">
+          <section class="settings-section settings-page" id="settings-chat" data-settings-page="chat" hidden>
+            <button class="settings-back" type="button" data-settings-back><span aria-hidden="true">→</span><span>رجوع إلى أقسام الإعدادات</span></button>
+
             <h2>المحادثة والبيانات</h2>
             <div class="settings-card">
               <div class="info-row"><span>حالة البيئة</span><strong id="set-env-status">جارٍ التحميل...</strong></div>
@@ -171,11 +215,13 @@
             </div>
           </section>
 
-          <section class="settings-section" id="settings-app">
+          <section class="settings-section settings-page" id="settings-app" data-settings-page="app" hidden>
+            <button class="settings-back" type="button" data-settings-back><span aria-hidden="true">→</span><span>رجوع إلى أقسام الإعدادات</span></button>
+
             <h2>التطبيق</h2>
             <div class="settings-card">
               <div class="info-row"><span>الاسم</span><strong>OpenCode Rust</strong></div>
-              <div class="info-row"><span>الإصدار</span><strong id="set-app-version">0.6.0</strong></div>
+              <div class="info-row"><span>الإصدار</span><strong id="set-app-version">0.6.1</strong></div>
               <div class="info-row"><span>الحزمة</span><strong dir="ltr">com.comndan.opcoderust</strong></div>
               <div class="info-row"><span>المنصة</span><strong>arm64-v8a</strong></div>
               <div class="info-row"><span>الوضع</span><strong>مظلم داكن دائماً</strong></div>

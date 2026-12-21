@@ -1,4 +1,5 @@
-/* Phase 6 batch 1: flat near-black dark UI in the spirit of the Lite
+/* Phase 6b: settings sections are folder entries; each section opens
+   its own page (settings-root + settings-page). Phase 6 batch 1: flat near-black dark UI in the spirit of the Lite
    screenshots (A1977276/A1977364): floating pill top bar, plain-text
    assistant replies on the flat background, calm dark user bubbles,
    a vertical collapsible activity timeline (bulb = thinking,
@@ -588,6 +589,39 @@ details.activity-group > summary::-webkit-details-marker { display: none; }
 #probe-status { margin: 0; font-size: 13.5px; line-height: 1.7; color: var(--text-secondary); overflow-wrap: anywhere; }
 
 /* ---------- settings ---------- */
+.settings-root { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.settings-folder {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 68px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: start;
+  cursor: pointer;
+}
+.settings-folder:active { background: var(--surface-raised); }
+.settings-back {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+}
+.settings-back:active { background: var(--surface); }
 .settings-section { display: flex; flex-direction: column; gap: 10px; margin-bottom: 8px; }
 .settings-section h2 { margin: 10px 2px 0; font-size: 16px; }
 .settings-card {

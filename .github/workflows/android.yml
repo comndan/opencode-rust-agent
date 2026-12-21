@@ -1,7 +1,7 @@
 # Builds the Android app (arm64-v8a, stable-signed release APK) on a GitHub-hosted Linux
 # runner. Run it from the Actions tab (workflow_dispatch) to download the
-# APK as an artifact. Phase 6 batch 1: drawer/screens navigation, persistent
-# terminal, activity timeline, and clean settings (states/policy only).
+# APK as an artifact. Phase 6b: settings sections as folders, each opening
+# its own page; otherwise the phase-6 batch-1 screens/runtime unchanged.
 #
 # Phase 3b: the APK is signed with ONE stable project keystore that exists
 # ONLY as GitHub Actions secrets (ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD /
@@ -272,7 +272,7 @@ jobs:
           echo "apksigner: $APKSIGNER"
           BADGING="$("$AAPT" dump badging "$APK")"
           printf '%s\n' "$BADGING" | grep -E "^(package:|application-label:|launchable-activity:|native-code:|sdkVersion:|targetSdkVersion:)"
-          printf '%s\n' "$BADGING" | grep -q "package: name='com.comndan.opcoderust' versionCode='6000' versionName='0.6.0'"
+          printf '%s\n' "$BADGING" | grep -q "package: name='com.comndan.opcoderust' versionCode='6001' versionName='0.6.1'"
           printf '%s\n' "$BADGING" | grep -q "application-label:'OpenCode Rust'"
           printf '%s\n' "$BADGING" | grep -qx "native-code: 'arm64-v8a'"
           printf '%s\n' "$BADGING" | grep -q "targetSdkVersion:'37'"
