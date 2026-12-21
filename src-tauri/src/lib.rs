@@ -13,9 +13,16 @@
 //! (uname/id/opencode --version/opencode --help) proves it runs and its
 //! real output goes to the chat screen.
 //!
-//! NOT here: shell/commands UI, file editing, MCP/plugins, accounts/keys,
-//! and any root/su/KernelSU. Downloads are SHA-256 verified before
-//! anything is unpacked or executed.
+//! Phase 5 adds free one-shot Linux commands: the user's own text is
+//! passed as a single argument to the GUEST shell (`/bin/sh -c`) inside
+//! the same proot rootfs (never to a host shell), with the same clean
+//! env and DNS repair, a bounded timeout and bounded output. Each
+//! command runs independently from the guest workdir; no shell session
+//! persists between commands.
+//!
+//! NOT here: file editing/manager, MCP/plugins, accounts/keys, and any
+//! root/su/KernelSU. Downloads are SHA-256 verified before anything is
+//! unpacked or executed.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -58,6 +65,13 @@ const PROGRESS_EVENT: &str = "setup://progress";
 // Bounded probe: a hung guest must not hang the app forever.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
 const CHAT_TIMEOUT: Duration = Duration::from_secs(180);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+/// Free commands: cap what is read from each guest stream (the reader
+/// keeps draining past the cap so the guest never blocks on a full
+/// pipe), cap the user's command text, and cap what is shown.
+const COMMAND_CAPTURE_MAX_BYTES: usize = 1024 * 1024;
+const COMMAND_MAX_CHARS: usize = 4000;
+const COMMAND_OUTPUT_MAX_CHARS: usize = 12000;
 // Downloads: allow slow connections, but not an endless trickle.
 const DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
 
@@ -582,14 +596,29 @@ struct CapturedOutput {
     stderr: String,
     code: String,
     timed_out: bool,
+    truncated: bool,
+}
+
+fn run_guest_capture(
+    cmd: Command,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<CapturedOutput, String> {
+    // Probe/chat outputs are small and trusted; keep a generous cap so
+    // the reader threads still drain (never deadlock on a full pipe).
+    run_guest_capture_capped(cmd, stdin_data, timeout, 8 * 1024 * 1024)
 }
 
 /// Spawn the guest command, optionally feed it stdin bytes, capture
-/// stdout/stderr on threads, and kill it after `timeout`.
-fn run_guest_capture(
+/// stdout/stderr on threads (each stream captured up to
+/// `max_bytes_per_stream`; bytes past the cap are drained and dropped
+/// so a noisy guest command cannot fill memory or block on a pipe),
+/// and kill it after `timeout`.
+fn run_guest_capture_capped(
     mut cmd: Command,
     stdin_data: Option<&[u8]>,
     timeout: Duration,
+    max_bytes_per_stream: usize,
 ) -> Result<CapturedOutput, String> {
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
@@ -610,24 +639,42 @@ fn run_guest_capture(
         }
         _ => None,
     };
-    let mut out_pipe = child
+    let out_pipe = child
         .stdout
         .take()
         .ok_or_else(|| "تعذّر التقاط مخرجات بيئة لينكس.".to_string())?;
-    let mut err_pipe = child
+    let err_pipe = child
         .stderr
         .take()
         .ok_or_else(|| "تعذّر التقاط مخرجات بيئة لينكس.".to_string())?;
-    let out_thread = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out_pipe.read_to_end(&mut v);
-        v
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err_pipe.read_to_end(&mut v);
-        v
-    });
+    fn read_capped<R: Read>(mut pipe: R, max_bytes_per_stream: usize) -> (Vec<u8>, bool) {
+        let mut v: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if v.len() < max_bytes_per_stream {
+                        let room = max_bytes_per_stream - v.len();
+                        let take = room.min(n);
+                        v.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (v, truncated)
+    };
+    let out_thread =
+        std::thread::spawn(move || read_capped(out_pipe, max_bytes_per_stream));
+    let err_thread =
+        std::thread::spawn(move || read_capped(err_pipe, max_bytes_per_stream));
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -653,11 +700,12 @@ fn run_guest_capture(
     if let Some(handle) = stdin_thread {
         let _ = handle.join();
     }
-    let out_bytes = out_thread.join().unwrap_or_default();
-    let err_bytes = err_thread.join().unwrap_or_default();
+    let (out_bytes, out_trunc) = out_thread.join().unwrap_or_default();
+    let (err_bytes, err_trunc) = err_thread.join().unwrap_or_default();
     Ok(CapturedOutput {
         stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+        truncated: out_trunc || err_trunc,
         code: status
             .code()
             .map(|c| c.to_string())
@@ -992,6 +1040,107 @@ async fn chat_send(app: AppHandle, text: String) -> Result<ChatReply, String> {
     }
 }
 
+/// Trim and validate a free Linux command from the UI. Returns the
+/// command to run, or an Arabic user-facing reason (empty / too long).
+fn normalize_command(raw: &str) -> Result<String, String> {
+    let command = raw.trim();
+    if command.is_empty() {
+        return Err("الأمر فارغ. اكتب أمراً أولاً مثل pwd أو ls.".to_string());
+    }
+    if command.chars().count() > COMMAND_MAX_CHARS {
+        return Err(format!(
+            "الأمر طويل جداً (الحد الأقصى {COMMAND_MAX_CHARS} حرفاً). قسّمه إلى أوامر أصغر."
+        ));
+    }
+    Ok(command.to_string())
+}
+
+/// Format one free-command run for the single LTR output block: the
+/// command once, stdout then stderr (ANSI-free), a truncation note if
+/// the shown text was cut, the exit code, and a distinct timeout line.
+/// A nonzero guest exit is a normal result here (its output is what
+/// the user asked to see), so this always returns the formatted text;
+/// only infrastructure failures upstream become `Err`.
+fn format_command_output(command: &str, cap: &CapturedOutput) -> String {
+    let mut text = format!("$ {command}\n");
+    let stdout = strip_ansi(&cap.stdout);
+    let stderr = strip_ansi(&cap.stderr);
+    let mut body = stdout;
+    if !stderr.trim().is_empty() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str("[stderr]\n");
+        body.push_str(&stderr);
+    }
+    if body.trim().is_empty() {
+        body.push_str("(لا مخرجات)");
+    }
+    text.push_str(&body);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let overlong = text.chars().count() > COMMAND_OUTPUT_MAX_CHARS;
+    if overlong {
+        // Cut the body first (leaving room), so the truncation note
+        // and the exit line below always survive.
+        let keep = COMMAND_OUTPUT_MAX_CHARS.saturating_sub(200);
+        text = text.chars().take(keep).collect();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if cap.truncated || overlong {
+        text.push_str("[تم اقتطاع جزء من المخرجات الطويلة لعرضها هنا]\n");
+    }
+    text.push_str(&format!("[exit={}]", cap.code));
+    if cap.timed_out {
+        text.push_str(&format!(
+            "\n[انتهت مهلة الأمر بعد {} ثانية وتم إيقافه]",
+            COMMAND_TIMEOUT.as_secs()
+        ));
+    }
+    text
+}
+
+/// Phase 5 free Linux command: run ONE user command, one-shot, inside
+/// the already-provisioned proot rootfs. The user text is the agenda
+/// by design: it is passed as a single argument to the GUEST shell
+/// (`/bin/sh -c <command>` as argv via `guest_command`, which also
+/// repairs the guest DNS config and uses the same clean env and
+/// workdir). It never goes through a host shell and is never
+/// concatenated into a host command. No phone root/su/KernelSU and no
+/// phone files: proot bindings are exactly the existing ones. Each
+/// command starts fresh in /root (HOME=/root), so cd/env changes do
+/// not persist between commands.
+fn linux_command_blocking(app: &AppHandle, raw_command: &str) -> Result<String, String> {
+    let command = normalize_command(raw_command)?;
+    let paths = collect_paths(app)?;
+    if !paths.is_installed() {
+        return Err(
+            "بيئة لينكس ليست جاهزة بعد في هذا التطبيق. اضغط زر «إعداد لينكس وتشغيل فحص OpenCode» أولاً حتى يكتمل التجهيز، ثم أعد تشغيل أمرك."
+                .to_string(),
+        );
+    }
+    let argv: Vec<String> = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        command.clone(),
+    ];
+    let cmd = guest_command(&paths, &argv)?;
+    let cap = run_guest_capture_capped(cmd, None, COMMAND_TIMEOUT, COMMAND_CAPTURE_MAX_BYTES)?;
+    Ok(format_command_output(&command, &cap))
+}
+
+#[tauri::command]
+async fn linux_command(app: AppHandle, command: String) -> Result<String, String> {
+    match tauri::async_runtime::spawn_blocking(move || linux_command_blocking(&app, &command)).await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("تعطّل تنفيذ الأمر في الخلفية: {e}")),
+    }
+}
+
 fn setup_and_probe_blocking(app: &AppHandle) -> Result<String, String> {
     let paths = collect_paths(app)?;
     if paths.is_installed() {
@@ -1168,6 +1317,67 @@ mod tests {
         assert!(parsed.text.is_empty());
     }
 
+    fn sample_cap(stdout: &str, stderr: &str, code: &str, timed_out: bool) -> CapturedOutput {
+        CapturedOutput {
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            code: code.to_string(),
+            timed_out,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn command_output_shows_command_output_and_exit() {
+        // The exact arithmetic example from the phase-5 plan.
+        let cap = sample_cap("14\n", "", "0", false);
+        let out = format_command_output("echo $((2+3*4))", &cap);
+        assert!(out.starts_with("$ echo $((2+3*4))\n14\n"), "{out}");
+        assert!(out.ends_with("[exit=0]"), "{out}");
+        assert_eq!(out.matches("[exit=0]").count(), 1);
+    }
+
+    #[test]
+    fn command_output_nonzero_exit_shows_stderr_and_exit() {
+        let cap = sample_cap("", "sh: 1: nosuchcmd: not found\n", "127", false);
+        let out = format_command_output("nosuchcmd", &cap);
+        assert!(out.contains("[stderr]"), "{out}");
+        assert!(out.contains("not found"), "{out}");
+        assert!(out.ends_with("[exit=127]"), "{out}");
+    }
+
+    #[test]
+    fn command_output_timeout_is_distinguished_from_exit() {
+        let cap = sample_cap("partial\n", "", "signal", true);
+        let out = format_command_output("sleep 9999", &cap);
+        assert!(out.contains("partial"), "{out}");
+        assert!(out.contains("[exit=signal]"), "{out}");
+        assert!(out.contains("انتهت مهلة الأمر"), "{out}");
+    }
+
+    #[test]
+    fn command_output_truncates_very_long_output() {
+        let big = "x".repeat(COMMAND_OUTPUT_MAX_CHARS * 3);
+        let cap = sample_cap(&big, "", "0", false);
+        let out = format_command_output("yes x", &cap);
+        assert!(out.chars().count() <= COMMAND_OUTPUT_MAX_CHARS + 64, "{}", out.chars().count());
+        assert!(out.contains("تم اقتطاع"), "{out}");
+        // The exit line survives truncation and appears once.
+        assert_eq!(out.matches("[exit=0]").count(), 1);
+        assert!(out.ends_with("[exit=0]"), "{out}");
+    }
+
+    #[test]
+    fn command_validation_rejects_empty_and_overlong() {
+        assert_eq!(
+            normalize_command("  ").unwrap_err().starts_with("الأمر فارغ"),
+            true
+        );
+        assert_eq!(normalize_command("  pwd  ").unwrap(), "pwd");
+        let over = "a".repeat(COMMAND_MAX_CHARS + 1);
+        assert!(normalize_command(&over).unwrap_err().contains("طويل جداً"));
+    }
+
     #[test]
     fn session_id_validation() {
         assert!(valid_session_id("ses_d680dd64dffeRNlzlSfwdBgwPn"));
@@ -1198,7 +1408,7 @@ mod tests {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![probe_status, setup_and_probe, chat_send])
+        .invoke_handler(tauri::generate_handler![probe_status, setup_and_probe, chat_send, linux_command])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

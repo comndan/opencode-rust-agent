@@ -241,6 +241,77 @@ body {
   font-size: 13px;
 }
 
+/* Phase 5 free-command panel: docked above the chat composer, separate
+   from the chat transcript. Same dark surfaces; the output reuses the
+   single-result .command-output treatment. */
+.command-panel {
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.command-panel p {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.command-form {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.command-form input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 14px;
+  font-size: 16px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--text);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  outline: none;
+}
+
+.command-form input::placeholder { color: var(--text-secondary); }
+.command-form input:focus { border-color: var(--accent); }
+.command-form input:disabled { opacity: 0.65; }
+
+.command-form button {
+  min-height: 44px;
+  padding: 10px 18px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--accent);
+  border: none;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.command-form button:active { background: var(--accent-pressed); }
+.command-form button:disabled { opacity: 0.55; cursor: default; }
+.command-form button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+
+/* Command errors stay in their own RTL status line (never a chat bubble). */
+.command-status {
+  direction: rtl;
+  text-align: right;
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #f3b8b8;
+  overflow-wrap: anywhere;
+}
+
+.command-status[hidden] { display: none !important; }
+
 .composer button:disabled {
   opacity: 0.55;
   cursor: default;

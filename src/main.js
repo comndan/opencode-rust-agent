@@ -8,6 +8,11 @@ const sendBtn = document.getElementById("send");
 const probeStatus = document.getElementById("probe-status");
 const probeBtn = document.getElementById("probe-btn");
 const probeLog = document.getElementById("probe-log");
+const commandForm = document.getElementById("command-form");
+const commandInput = document.getElementById("command-input");
+const commandRunBtn = document.getElementById("command-run");
+const commandLog = document.getElementById("command-log");
+const commandStatus = document.getElementById("command-status");
 const setupLog = document.getElementById("setup-log");
 
 let chatRunning = false;
@@ -119,5 +124,47 @@ probeBtn.addEventListener("click", async () => {
   }
 });
 
+// Phase 5 free Linux commands: a separate one-shot path from chat.
+// The command goes to the guest shell inside proot only; its result is
+// shown exactly once in the LTR #command-log block and never creates
+// chat bubbles or touches the OpenCode session.
+let commandRunning = false;
+
+function refreshCommandState() {
+  commandRunBtn.disabled = commandRunning || !commandInput.value.trim();
+}
+
+commandInput.addEventListener("input", refreshCommandState);
+
+commandForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (commandRunning) return;
+  const command = commandInput.value.trim();
+  if (!command) return;
+  commandInput.value = "";
+  commandRunning = true;
+  commandInput.disabled = true;
+  commandLog.hidden = true;
+  commandLog.textContent = "";
+  commandStatus.hidden = false;
+  commandStatus.textContent = "جارٍ تنفيذ الأمر داخل بيئة Linux...";
+  refreshCommandState();
+  try {
+    const output = await invoke("linux_command", { command });
+    commandLog.textContent = output;
+    commandLog.hidden = false;
+    commandStatus.hidden = true;
+    commandStatus.textContent = "";
+  } catch (error) {
+    commandStatus.textContent = "خطأ: " + String(error);
+  } finally {
+    commandRunning = false;
+    commandInput.disabled = false;
+    refreshCommandState();
+    commandInput.focus();
+  }
+});
+
 refreshSendState();
+refreshCommandState();
 refreshStatus();

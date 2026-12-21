@@ -14,13 +14,19 @@ then asserts the phase-3b layout contract:
   * probe output in exactly ONE LTR, bidi-isolated region (no duplicate
     chat bubble), Arabic progress in its RTL container
   * no horizontal overflow at either viewport; controls >= 44dp tall
+  * phase-5 free-command panel: run -> output exactly once in its own
+    LTR region with [exit=N], error case shows exit code + first stderr
+    line in its RTL status line, empty command disabled, and commands
+    never create chat bubbles
 
 Honest limits: this is a desktop-Chromium render of the frontend only.
 It does NOT run the arm64 APK, an Android emulator, proot, or OpenCode,
 and the probe output is sample data injected by the mock. Chat replies are
 likewise sample data from a mocked chat_send; the real OpenCode CLI,
 proot and network are not exercised here. Screenshots are
-saved for human inspection as CI artifacts.
+saved for human inspection as CI artifacts. Free-command outputs are
+likewise sample data from a mocked linux_command; real proot shell
+execution is not exercised here.
 """
 
 import json
@@ -53,6 +59,8 @@ USAGE
 
 SAMPLE_REPLY = "هذا رد OpenCode التجريبي للتحقق من المحادثة."
 
+SAMPLE_COMMAND_OUTPUT = "$ echo $((2+3*4))\n14\n[exit=0]"
+
 PROGRESS_LINES = [
     "بيئة لينكس وOpenCode جاهزان مسبقاً داخل التطبيق، لن يُعاد تنزيلهما.",
     "تشغيل الفحص داخل بيئة لينكس المعزولة (proot، بلا روت): uname و id و opencode --version",
@@ -78,6 +86,7 @@ INIT_SCRIPT = r"""
   const SAMPLE = __SAMPLE_JSON__;
   const PROGRESS = __PROGRESS_JSON__;
   const REPLY = __REPLY_JSON__;
+  const COMMAND_OUTPUT = __COMMAND_JSON__;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
     unregisterListener: (_event, id) => callbacks.delete(id),
   };
@@ -124,13 +133,20 @@ INIT_SCRIPT = r"""
         }
         return { text: REPLY };
       }
+      if (cmd === "linux_command") {
+        await new Promise((r) => setTimeout(r, 250));
+        if (String(args.command || "").includes("__CMD_ERROR__")) {
+          throw new Error("تعذّر تنفيذ الأمر (رمز الخروج 127): FIRST-CMD-STDERR-LINE command not found sample");
+        }
+        return COMMAND_OUTPUT;
+      }
       return null;
     },
   };
 })();
 """.replace("__SAMPLE_JSON__", json.dumps(SAMPLE_OUTPUT, ensure_ascii=False)).replace(
     "__PROGRESS_JSON__", json.dumps(PROGRESS_LINES, ensure_ascii=False)
-).replace("__REPLY_JSON__", json.dumps(SAMPLE_REPLY, ensure_ascii=False))
+).replace("__REPLY_JSON__", json.dumps(SAMPLE_REPLY, ensure_ascii=False)).replace("__COMMAND_JSON__", json.dumps(SAMPLE_COMMAND_OUTPUT, ensure_ascii=False))
 
 METRICS_JS = r"""
 () => {
@@ -141,6 +157,8 @@ METRICS_JS = r"""
   const bg = (sel) => { const c = cs(sel); return c ? c.backgroundColor : null; };
   const fg = (sel) => { const c = cs(sel); return c ? c.color : null; };
   const probe = document.getElementById('probe-log');
+  const commandLog = document.getElementById('command-log');
+  const commandStatus = document.getElementById('command-status');
   const setup = document.getElementById('setup-log');
   const bodyText = document.body.innerText;
   const h1 = document.querySelector('.header h1').getBoundingClientRect();
@@ -171,6 +189,18 @@ METRICS_JS = r"""
     probeClientWidth: probe.clientWidth,
     setupDirection: getComputedStyle(setup).direction,
     setupChildCount: setup.children.length,
+    commandLogCount: document.querySelectorAll('#command-log').length,
+    commandText: commandLog.textContent,
+    commandLogHidden: commandLog.hidden,
+    commandStatusText: commandStatus.textContent,
+    commandStatusHidden: commandStatus.hidden,
+    commandRunDisabled: document.getElementById('command-run').disabled,
+    commandDirection: getComputedStyle(commandLog).direction,
+    commandUnicodeBidi: getComputedStyle(commandLog).unicodeBidi,
+    commandScrollWidth: commandLog.scrollWidth,
+    commandClientWidth: commandLog.clientWidth,
+    commandBtnHeight: document.getElementById('command-run').getBoundingClientRect().height,
+    commandInputHeight: document.getElementById('command-input').getBoundingClientRect().height,
     outputRegionCount: document.querySelectorAll('.command-output').length,
     probeLogCount: document.querySelectorAll('#probe-log').length,
     bubbleCount: document.querySelectorAll('#messages .bubble').length,
@@ -226,6 +256,11 @@ def static_checks(failures):
         ("chat_send" in js, "composer is wired to the real chat command"),
         ("جارٍ انتظار رد OpenCode" in js, "running state is shown while chat is in flight"),
         (".bubble.error" in css, "chat error bubble is styled"),
+        ("linux_command" in js, "free-command panel is wired to the linux_command backend"),
+        ("جارٍ تنفيذ الأمر داخل بيئة Linux" in js, "command running state is shown in Arabic"),
+        ('id="command-log" class="command-output" dir="ltr"' in html, "single LTR command-output region in HTML"),
+        ('id="command-input"' in html and 'id="command-run"' in html, "command field and run button in HTML"),
+        (".command-panel" in css and ".command-status" in css, "command panel and status line are styled"),
     ]
     for ok, label in checks:
         print(("PASS " if ok else "FAIL ") + "static: " + label)
@@ -258,7 +293,8 @@ def dynamic_checks(metrics, label, failures):
     check("pre-wrap" in (metrics["probeWhiteSpace"] or ""), "probe output preserves wrapped lines")
     check(metrics["setupDirection"] == "rtl", "Arabic setup log direction is rtl")
     check(metrics["setupChildCount"] >= 2, "Arabic setup progress lines reached the RTL log")
-    check(metrics["outputRegionCount"] == 1 and metrics["probeLogCount"] == 1, "exactly one probe-output region")
+    check(metrics["outputRegionCount"] == 2 and metrics["probeLogCount"] == 1 and metrics["commandLogCount"] == 1,
+          "exactly two output regions: one probe + one command")
     check(metrics["bubbleCount"] == 4 and metrics["outputBubbleCount"] == 0,
           "user+assistant+error bubbles only; probe output not duplicated into chat")
     check(metrics["assistantCount"] == 1, "exactly one assistant reply bubble")
@@ -268,12 +304,26 @@ def dynamic_checks(metrics, label, failures):
     check("FIRST-STDERR-LINE" in metrics.get("errorText", ""), "error bubble shows the first stderr line")
     check(metrics["sendDisabled"] is True, "send stays disabled while the composer is empty")
     check(metrics["versionOccurrences"] == 1, "sample version string appears exactly once")
-    check(metrics["exitOccurrences"] == 1, "[exit=0] appears exactly once")
+    check(metrics["exitOccurrences"] == 2, "[exit=0] appears exactly twice (probe + command)")
+    check((metrics.get("commandText") or "").startswith("$ echo"), "command output shows the command once")
+    check("14" in (metrics.get("commandText") or "") and (metrics.get("commandText") or "").count("[exit=0]") == 1,
+          "command output shows its result and exactly one [exit=0]")
+    check(metrics.get("commandLogHidden") is False, "command output is visible after a successful run")
+    check("FIRST-CMD-STDERR-LINE" in (metrics.get("commandErrorText") or ""),
+          "command error case shows the first stderr line (captured before the success run)")
+    check("127" in (metrics.get("commandErrorText") or ""), "command error case shows the exit code")
+    check(metrics.get("commandRunDisabled") is True, "run button is disabled while the command field is empty")
+    check(metrics.get("commandDirection") == "ltr", "command output direction is ltr")
+    check(metrics.get("commandUnicodeBidi") == "isolate", "command output is bidi-isolated")
     check((metrics["probeText"] or "").startswith("== uname =="), "probe output starts with the fixed probe")
     check(metrics["docScrollWidth"] <= metrics["innerWidth"], f"no horizontal overflow (doc {metrics['docScrollWidth']} <= vw {metrics['innerWidth']})")
     check(metrics["bodyScrollWidth"] <= metrics["innerWidth"], "body has no horizontal overflow")
     check(metrics["probeScrollWidth"] <= metrics["probeClientWidth"] + 1, "output block itself does not overflow sideways")
     check(metrics["probeBtnHeight"] >= 44, "probe button is at least 44dp tall")
+    check(metrics.get("commandBtnHeight", 0) >= 44, "command run button is at least 44dp tall")
+    check(metrics.get("commandInputHeight", 0) >= 44, "command input is at least 44dp tall")
+    check(metrics.get("commandScrollWidth", 0) <= metrics.get("commandClientWidth", 0) + 1,
+          "command output block does not overflow sideways")
     check(metrics["sendBtnHeight"] >= 44, "send button is at least 44dp tall")
     check(metrics["inputHeight"] >= 44, "composer input is at least 44dp tall")
     check(0 <= metrics["headerRectTop"] < 1, "header starts at the very top (safe-area paint area)")
@@ -347,11 +397,26 @@ def main():
                 page.wait_for_function(
                     "() => document.querySelector('#messages .bubble.error') !== null"
                 )
+                page.fill("#command-input", "__CMD_ERROR__ probe")
+                page.click("#command-run")
+                page.wait_for_function(
+                    "() => document.getElementById('command-status').textContent.includes('FIRST-CMD-STDERR-LINE')"
+                )
+                command_error_text = page.evaluate(
+                    "() => document.getElementById('command-status').textContent"
+                )
+                page.fill("#command-input", "echo $((2+3*4))")
+                page.click("#command-run")
+                page.wait_for_function(
+                    "() => { const p = document.getElementById('command-log');"
+                    " return !p.hidden && p.textContent.includes('[exit=0]'); }"
+                )
                 metrics = page.evaluate(METRICS_JS)
+                metrics["commandErrorText"] = command_error_text
                 shot = SHOT_DIR / f"ui-{width}x{height}.png"
                 page.screenshot(path=str(shot))
                 print(f"[{label}] metrics: " + json.dumps(
-                    {k: v for k, v in metrics.items() if k != "probeText"},
+                    {k: v for k, v in metrics.items() if k not in ("probeText", "commandText")},
                     ensure_ascii=False, sort_keys=True))
                 print(f"[{label}] screenshot: {shot}")
                 dynamic_checks(metrics, label, failures)
