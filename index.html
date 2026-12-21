@@ -11,8 +11,13 @@
     <main class="app">
       <header class="header">
         <h1>OpenCode Rust</h1>
-        <p>مرحلة 1 — رسائل محلية فقط، بلا شبكة وبلا نموذج بعد</p>
+        <p>مرحلة 3a — تشغيل OpenCode الحقيقي داخل بيئة لينكس معزولة بالتطبيق، بلا روت. الفحص يعرض مخرجات حقيقية من الثنائي نفسه.</p>
       </header>
+      <section class="probe-panel">
+        <p id="probe-status">جارٍ التحقق من حالة البيئة...</p>
+        <button id="probe-btn" type="button">إعداد لينكس وتشغيل فحص OpenCode</button>
+        <pre id="probe-log" dir="ltr" hidden></pre>
+      </section>
       <section id="messages" class="messages" aria-live="polite"></section>
       <form id="composer" class="composer">
         <input id="message-input" type="text" placeholder="اكتب رسالة محلية..." autocomplete="off" />

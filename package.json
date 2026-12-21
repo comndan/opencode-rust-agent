@@ -1,7 +1,7 @@
 {
   "name": "opencode-rust-agent",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,5 +12,8 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "vite": "^6.4.3"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2"
   }
 }
